@@ -5230,7 +5230,10 @@ static void test_ed010_missing_stop_parks_at_clamp(void)
 
     fixture_init(NULL);
     boot_ready();
-    t_onoff = 1u;
+    assert(dispatch_onoff(ZCL_CMD_ONOFF_ON, NULL, 0u) == ZCL_STA_SUCCESS);
+    t_onoff = 1u; /* plain Level frames are SDK-gated on the ZCL attr */
+    pump_ms(1000u);
+    assert(g_level.mode == GLSD301P_LEVEL_IDLE);
     g_level.current_level = 0x80u;
     assert(dispatch_sourced(0x5555u, 1u, ZCL_CMD_LEVEL_MOVE, move_up,
                             (u16)sizeof(move_up)) == ZCL_STA_SUCCESS);
@@ -5253,7 +5256,10 @@ static void test_ed010_parent_loss_mid_ramp(void)
 
     fixture_init(NULL);
     boot_ready();
-    t_onoff = 1u;
+    assert(dispatch_onoff(ZCL_CMD_ONOFF_ON, NULL, 0u) == ZCL_STA_SUCCESS);
+    t_onoff = 1u; /* plain Level frames are SDK-gated on the ZCL attr */
+    pump_ms(1000u);
+    assert(g_level.mode == GLSD301P_LEVEL_IDLE);
     g_level.current_level = DISPATCH_MIN_LEVEL;
     glsd301p_link_init(&link, true);
     glsd301p_link_note_joined(&link, 0x1234u, glsd301p_timebase_now_ms());
