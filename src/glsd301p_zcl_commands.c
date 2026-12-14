@@ -216,6 +216,8 @@ uint8_t glsd301p_zcl_level_command_from(glsd301p_zcl_ctx_t *ctx,
         stats->stop = glsd301p_zcl_sat_inc_u16(stats->stop);
         glsd301p_zcl_level_note(stats, src, cmd_id);
         glsd301p_control_level_freeze(ctx->control);
+        /* A command stopped before its first output has no latency. */
+        stats->cmd_pending = false;
         return ZCL_STA_SUCCESS;
     default:
         return ZCL_STA_UNSUP_CLUSTER_COMMAND;

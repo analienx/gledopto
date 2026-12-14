@@ -534,7 +534,13 @@ void glsd301p_control_level_freeze(glsd301p_control_ctx_t *ctx)
         return;
     }
     if (ctx->level->mode != GLSD301P_LEVEL_IDLE && glsd301p_control_ready(ctx)) {
+        /* The freeze sample ends the old transition; it is not the first
+         * output of a command being admitted now. */
+        bool pending = ctx->stats.cmd_pending;
+
+        ctx->stats.cmd_pending = false;
         (void)glsd301p_control_level_advance(ctx, glsd301p_timebase_now_ms());
+        ctx->stats.cmd_pending = pending;
     }
     glsd301p_control_level_cancel(ctx);
 }

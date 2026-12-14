@@ -5217,6 +5217,17 @@ static void test_ed010_full_range_wall_ramp(void)
                             (u16)sizeof(move_down)) == ZCL_STA_SUCCESS);
     pump_ms(4100u);
     assert(g_level.current_level == DISPATCH_MIN_LEVEL);
+    /* Replacing a running ramp: latency runs to the new transition's
+     * first tick, not to the old ramp's freeze sample. */
+    assert(dispatch_sourced(0x4444u, 3u, ZCL_CMD_LEVEL_MOVE, move_up,
+                            (u16)sizeof(move_up)) == ZCL_STA_SUCCESS);
+    pump_ms(300u);
+    g_ctx.stats.max_cmd_to_output_ms = 0u;
+    assert(dispatch_sourced(0x4444u, 4u, ZCL_CMD_LEVEL_MOVE, move_down,
+                            (u16)sizeof(move_down)) == ZCL_STA_SUCCESS);
+    pump_ms(100u);
+    assert(g_ctx.stats.max_cmd_to_output_ms >= GLSD301P_TIMER_LEVEL_MS);
+    assert(g_ctx.stats.max_cmd_to_output_ms <= 80u);
     /* Plain Move never switches power at either end. */
     assert(t_onoff == 1u);
     assert(g_ctx.stats.max_interp_gap_ms <= 100u);
