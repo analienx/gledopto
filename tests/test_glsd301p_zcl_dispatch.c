@@ -3669,7 +3669,9 @@ static void test_r20_movetolevel_keeps_duration(void)
     pump_ms(8100u);
     assert(g_level.mode == GLSD301P_LEVEL_TARGET);
     assert(g_level.current_level == 0x04u);
-    assert(g_level.remaining_time == 19u);
+    /* Sampled at the last 40 ms tick (8080..8100 ms): 19 or 20 tenths left
+     * of the full 100, not a proportionally shortened duration. */
+    assert(g_level.remaining_time >= 19u && g_level.remaining_time <= 20u);
     pump_ms(2000u);
     assert(g_level.mode == GLSD301P_LEVEL_IDLE);
     assert(g_level.current_level == DISPATCH_MIN_LEVEL);
