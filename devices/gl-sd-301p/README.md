@@ -98,7 +98,9 @@ expired, a private copy was re-hashed on 2026-12-14 and matches). ED-009 →
 ED-010 → ED-009 is a downgrade by file version; the pinned OTA client accepts
 any different file version (the WWAH downgrade lock is not built), but the
 Zigbee2MQTT index must offer the lower version explicitly. Check that offer
-read-only before installing ED-010. Baseline the ED-009 unit with the bench
+read-only before installing ED-010. `glsd301p_release_plan.py --rollback-image
+--rollback-url` plans it as a `/downgrade` request bound to the pinned SHA-256,
+SHA-512 and header version; it needs a reachable device. Baseline the ED-009 unit with the bench
 (`baseline`, `soak`) first so `comparison` has evidence to compare.
 
 The sections below are historical: they describe the earlier PR #6 candidate.

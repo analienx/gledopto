@@ -243,6 +243,9 @@ fi
 awk '/zcl_register\(GLSD301P_ENDPOINT/{r=NR} /glsd_reporting_init\(\);/{if (r && NR>r) ok=1} END{exit !ok}' "$TARGET/glsd301p_telink_target.c" || {
   echo 'ERROR: reporting must be initialised after zcl_register' >&2; exit 1;
 }
+if grep -rq 'REJOIN_INSECURITY\|zb_rejoinSecModeSet' "$TARGET" "$CORE"; then
+  echo 'ERROR: firmware must never select unsecured rejoin (SDK default kept)' >&2; exit 1
+fi
 [[ "$(grep -co 'zb_rejoinReqWithBackOff' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
   echo 'ERROR: target must contain exactly one rejoin start site' >&2; exit 1;
 }

@@ -228,7 +228,7 @@ def build_ota(inner: bytes) -> bytes:
     return result
 
 
-def validate_ota(data: bytes) -> dict:
+def validate_ota(data: bytes, file_version: int = DEFAULT_FILE_VERSION) -> dict:
     if len(data) < OTA_HEADER_LEN + 6:
         raise EndDeviceOtaError("OTA is too short")
     magic, header_ver, header_len, field_control, mfr, image, version, stack, name, total = struct.unpack_from(
@@ -241,7 +241,7 @@ def validate_ota(data: bytes) -> dict:
     if (mfr, image, version, stack) != (
         DEFAULT_MANUFACTURER,
         DEFAULT_IMAGE_TYPE,
-        DEFAULT_FILE_VERSION,
+        file_version,
         ZIGBEE_STACK_VERSION,
     ):
         raise EndDeviceOtaError("outer Zigbee OTA identity mismatch")
@@ -262,7 +262,7 @@ def validate_ota(data: bytes) -> dict:
         inner,
         manufacturer_code=DEFAULT_MANUFACTURER,
         image_type=DEFAULT_IMAGE_TYPE,
-        file_version=DEFAULT_FILE_VERSION,
+        file_version=file_version,
         max_final_size=BANK_A_SLOT_END,
     )
     return {

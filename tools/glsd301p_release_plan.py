@@ -37,6 +37,14 @@ Z2M_SEMANTICS_SOURCE = "zigbee2mqtt 2.1.3-2.14.3 / zigbee-herdsman 11.2.0 (publi
 UPDATE_TOPIC = "zigbee2mqtt/bridge/request/device/ota_update/update"
 DOWNGRADE_TOPIC = UPDATE_TOPIC + "/downgrade"
 
+# ED-009 rollback: the hosted-build OTA installed 2026-11-14 (CI artifact
+# expired; private copy re-hashed 2026-12-14). Pinned, never taken on trust.
+ED009_FILE_VERSION = 0x7F0A0001
+ED009_SHA256 = "d93ed2f8d091dbca2f607da2d418767050f9fb0236fca5f5cf3e4629a63e3fd9"
+ED009_SHA512 = (
+    "b37c5c523d00fba8b45968e15bdc8adbd5fdede64912ca08fe5e8324af6486272554302e3ebeea979b6935f0029bc548d801da3e7fb24f6a0cefb3066c4f76d8"
+)
+
 
 def _valid_url(url: str) -> bool:
     parsed = urlparse(url)
@@ -65,13 +73,43 @@ def _validated_vendor_recovery(preflight: dict, candidate_file_version: object) 
     return vendor
 
 
+def ed009_rollback_request(image: bytes, url: str, candidate_file_version: int) -> dict:
+    """Planned /downgrade request back to the pinned ED-009 image, or raise."""
+    if not _valid_url(url) or urlparse(url).path.lower().endswith(".json"):
+        raise ReleasePlanError("rollback URL must be an explicit http(s) image URL, not an index")
+    if hashlib.sha256(image).hexdigest() != ED009_SHA256 or hashlib.sha512(image).hexdigest() != ED009_SHA512:
+        raise ReleasePlanError("rollback image is not the pinned ED-009 OTA")
+    try:
+        version = validate_ota(image, file_version=ED009_FILE_VERSION)["fileVersion"]
+    except EndDeviceOtaError as exc:
+        raise ReleasePlanError(f"rollback image is not a valid ED-009 End Device OTA: {exc}") from exc
+    if not version < candidate_file_version:
+        raise ReleasePlanError("ED-009 rollback must be a strict downgrade from the candidate fileVersion")
+    return {
+        "topic": DOWNGRADE_TOPIC,
+        "payload": {"id": TARGET_IEEE, "url": url},
+        "isDowngrade": True,
+        "expectedServedSha512": ED009_SHA512,
+        "expectedFileVersion": version,
+        "z2mVerifiesImageHash": False,
+        # Reachability is required: a downgrade cannot recover an unbootable image.
+        "requiresReachableDevice": True,
+    }
+
+
 def build_plan(
     candidate: Path,
     sidecar_path: Path,
     preflight_path: Path,
     url: str,
     recovery_url: str | None = None,
+    rollback_image: Path | None = None,
+    rollback_url: str | None = None,
 ) -> dict:
+    if (rollback_image is None) != (rollback_url is None):
+        raise ReleasePlanError("ED-009 rollback needs both the image and its URL")
+    if rollback_url is not None and rollback_url in (url, recovery_url):
+        raise ReleasePlanError("rollback URL must differ from the candidate and vendor recovery URLs")
     if not _valid_url(url):
         raise ReleasePlanError("candidate URL must be explicit http(s), not a file/global-index path")
     if recovery_url is not None and not _valid_url(recovery_url):
@@ -162,6 +200,11 @@ def build_plan(
         "firstValidCustomBootRiskAccepted": preflight.get("firstValidCustomBootRiskAccepted") is True,
         "plannedUpdateRequest": request,
         "plannedRecoveryRequest": recovery_request,
+        "plannedRollbackRequest": (
+            ed009_rollback_request(rollback_image.read_bytes(), rollback_url, header_version)
+            if rollback_image is not None
+            else None
+        ),
         "recoveryPlanned": recovery_planned,
         "zigbee2mqtt": {
             "minimumVersionForUrlRequests": Z2M_MIN_VERSION_FOR_URL,
@@ -210,10 +253,13 @@ def main(argv: list[str] | None = None) -> int:
         help="explicit http(s) URL of the byte-identical vendor recovery OTA; "
         "without it the plan is never decision-ready",
     )
+    p.add_argument("--rollback-image", type=Path, help="the pinned ED-009 OTA, for a planned rollback")
+    p.add_argument("--rollback-url", help="explicit http(s) URL serving --rollback-image")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
     try:
-        plan = build_plan(a.candidate, a.sidecar, a.preflight, a.url, a.recovery_url)
+        plan = build_plan(a.candidate, a.sidecar, a.preflight, a.url, a.recovery_url,
+                          a.rollback_image, a.rollback_url)
     except ReleasePlanError as exc:
         p.error(str(exc))
     a.out.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")

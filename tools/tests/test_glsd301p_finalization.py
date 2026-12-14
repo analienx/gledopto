@@ -476,6 +476,37 @@ class FinalizationTests(unittest.TestCase):
         )
         self.assertFalse(bad["pass"])
 
+    def test_ed009_rollback_is_pinned_validated_downgrade(self) -> None:
+        ed009 = release_plan.ED009_FILE_VERSION
+        with mock.patch.object(wrapper, "DEFAULT_FILE_VERSION", ed009):
+            image = wrapper.build_ota(finalized_inner(ed009))
+        url = "https://example.invalid/ed009.ota"
+        newer = wrapper.DEFAULT_FILE_VERSION
+        # Unpinned bytes are refused even when they parse as ED-009.
+        with self.assertRaisesRegex(release_plan.ReleasePlanError, "pinned ED-009"):
+            release_plan.ed009_rollback_request(image, url, newer)
+        pins = {"ED009_SHA256": hashlib.sha256(image).hexdigest(),
+                "ED009_SHA512": hashlib.sha512(image).hexdigest()}
+        with mock.patch.multiple(release_plan, **pins):
+            req = release_plan.ed009_rollback_request(image, url, newer)
+            self.assertEqual(req["topic"], release_plan.DOWNGRADE_TOPIC)
+            self.assertEqual(req["payload"], {"id": wrapper.TARGET_IEEE, "url": url})
+            self.assertEqual((req["expectedFileVersion"], req["expectedServedSha512"]),
+                             (ed009, pins["ED009_SHA512"]))
+            self.assertTrue(req["isDowngrade"] and req["requiresReachableDevice"])
+            with self.assertRaisesRegex(release_plan.ReleasePlanError, "strict downgrade"):
+                release_plan.ed009_rollback_request(image, url, ed009)
+            with self.assertRaisesRegex(release_plan.ReleasePlanError, "not an index"):
+                release_plan.ed009_rollback_request(image, "https://example.invalid/index.json", newer)
+        # Pinned hash but the wrong header version: refused.
+        wrong = wrapper.build_ota(finalized_inner(newer))
+        with mock.patch.multiple(release_plan, ED009_SHA256=hashlib.sha256(wrong).hexdigest(),
+                                 ED009_SHA512=hashlib.sha512(wrong).hexdigest()):
+            with self.assertRaisesRegex(release_plan.ReleasePlanError, "valid ED-009"):
+                release_plan.ed009_rollback_request(wrong, url, newer)
+        with self.assertRaisesRegex(release_plan.ReleasePlanError, "both the image and its URL"):
+            release_plan.build_plan(Path("c.ota"), Path("s.json"), Path("p.json"),
+                                    "https://example.invalid/c.ota", rollback_url=url)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
