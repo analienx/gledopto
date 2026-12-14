@@ -1,5 +1,12 @@
 # STATUS — GL-SD-301P
 
+## 2026-12-14: ED-010 candidate in review (not installed)
+
+PR #18 builds `GLSD-ED-010` (`0x7F0B0001`): keepalive, adaptive rejoin parent,
+40 ms dimming, validated reporting restore (SDK patch P8) and the Basic
+`0xFF12` link snapshot. All builds and tests run on GitHub-hosted CI only.
+Nothing has been flashed; ED-009 stays live and is the rollback image.
+
 ## 2026-11-14: flash ban of 2026-11-03 lifted for ED-009
 
 The earlier candidate left a unit with dead Zigbee and needed a wired recovery (critical incident #9, 2026-11-03). The reviewed ED-008 line was then wired-flashed and ran correctly, and ED-009 was installed over the air after a fresh review. The owner accepted the result ("works as charm") and lifted the DO NOT FLASH notice. The incident stays on record in issue #9.

@@ -54,6 +54,38 @@ conversion by OTA (this unit was first converted by SWire) and vendor
 recovery by OTA. The repository README explains how to reuse it on another
 GL-SD-301P.
 
+## ED-010 candidate (in review, not installed)
+
+```text
+softwareBuildID    GLSD-ED-010
+fileVersion        0x7F0B0001 (APP_BUILD 0x0B)
+dateCode           UTC date of the built commit
+Basic 0xFF10/0xFF11 unchanged (48 B health, 10 B supply)
+Basic 0xFF12       v1 64-byte read-only link/dimming snapshot; read it alone
+```
+
+Changes against ED-009:
+
+- Keepalive: the SDK poll rate is checked after every join and every 60 s;
+  any rate above 60 s (or 0) is set to 60 s, a faster rate is kept. Retries
+  after 5, 15 and 60 s. Suspended during rejoin and OTA. No MQTT traffic.
+- Adaptive rejoin parent: after 2 losses of the same parent or 3 of any parent
+  within 10 minutes, the next rejoin does not prefer the previous parent. Built
+  in only because the pinned `libzb_ed.a` (`nwk_join.o`) reads
+  `PRE_PARENT_FIRST_WHEN_REJOIN`; the build log records `ADAPTIVE_PARENT`.
+- Dimming: 40 ms interpolation, fractional Move rates, replace and Stop
+  advance to "now" first, Stop reports the frozen level, exact duplicates of
+  the last 8 Level commands within 350 ms are dropped (Stop and direction
+  changes never).
+- Reporting: the SDK table is restored through pinned patch P8, which rejects
+  failed reads, counts above 8, duplicates, unknown or non-reportable
+  attributes; a bad table starts clean. Defaults (OnOff 0/600 s, Level
+  1/600 s/1) are written only for missing entries; serviced once a second.
+
+Bench phases for it: `link`, `link-soak`, `reporting`, `dimming` and
+`comparison` in `tools/glsd301p_bench.py`. Installing it needs a separate
+owner approval for the exact artifact; the ED-009 OTA above is the rollback.
+
 The sections below are historical: they describe the earlier PR #6 candidate.
 
 ## Independent End Device candidate

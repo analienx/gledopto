@@ -146,6 +146,10 @@ static glsd301p_zcl_ctx_t g_zctx;
 
 static unsigned g_level_cb_calls;
 static unsigned g_onoff_cb_calls;
+/* ED-010 replay: pass source/TSN through exactly as the target adapter does. */
+static bool g_sourced;
+static u16 g_src_addr;
+static u8 g_tsn;
 
 static status_t thunk_level(zclIncomingAddrInfo_t *addr, u8 cmd_id,
                             void *payload)
@@ -153,6 +157,13 @@ static status_t thunk_level(zclIncomingAddrInfo_t *addr, u8 cmd_id,
     g_level_cb_calls++;
     if (addr == NULL) {
         return ZCL_STA_INVALID_FIELD;
+    }
+    if (g_sourced) {
+        glsd301p_zcl_src_t src = {.src_addr = addr->srcAddr,
+                                  .src_ep = addr->srcEp,
+                                  .tsn = addr->seqNum};
+        return glsd301p_zcl_level_command_from(&g_zctx, &src, addr->dstEp,
+                                               cmd_id, payload);
     }
     return glsd301p_zcl_level_command(&g_zctx, addr->dstEp, cmd_id, payload);
 }
@@ -569,6 +580,11 @@ static u8 dispatch_frame(u16 cluster, u8 cmd, u8 direction,
     g_in.dataLen = payload_len;
     g_in.addrInfo.dstEp = ep;
     g_in.addrInfo.srcEp = 1u;
+    if (g_sourced) {
+        g_in.addrInfo.srcAddr = g_src_addr;
+        g_in.addrInfo.seqNum = g_tsn;
+        g_in.hdr.seqNum = g_tsn;
+    }
     g_in.attrCmd = NULL;
 
     info = zcl_findCluster(DISPATCH_EP, cluster);
@@ -798,6 +814,9 @@ static void test_level_step_move_stop(void)
     assert(g_level.mode == GLSD301P_LEVEL_TARGET);
     assert(g_level.target == 0x15u);
 
+    /* ED-010: a Step first advances a running transition to "now", which
+     * recomputes current_level; poke the level only while idle. */
+    g_level.mode = GLSD301P_LEVEL_IDLE;
     g_level.current_level = 0x05u;
     assert(dispatch_level(ZCL_CMD_LEVEL_STEP, step_down,
                           (u16)sizeof(step_down)) == ZCL_STA_SUCCESS);
@@ -806,6 +825,7 @@ static void test_level_step_move_stop(void)
     assert(g_level.target == DISPATCH_MIN_LEVEL);
 
     /* A saturating step short-circuits: already at target, stays IDLE. */
+    g_level.mode = GLSD301P_LEVEL_IDLE;
     g_level.current_level = DISPATCH_MAX_LEVEL;
     assert(dispatch_level(ZCL_CMD_LEVEL_STEP, step_up,
                           (u16)sizeof(step_up)) == ZCL_STA_SUCCESS);
@@ -5050,6 +5070,155 @@ static void test_startup_attribute_validation(void)
     assert(t_startup_onoff==255u && t_onoff==0u);
 }
 
+/* ---- ED-010 dimming replay (synthetic, from observed timing patterns) ---- */
+static u8 dispatch_sourced(u16 src, u8 tsn, u8 cmd, const u8 *payload,
+                           u16 len)
+{
+    u8 status;
+
+    g_sourced = true;
+    g_src_addr = src;
+    g_tsn = tsn;
+    status = dispatch_level(cmd, payload, len);
+    g_sourced = false;
+    return status;
+}
+
+static void test_ed010_retry_dedup_and_new_press(void)
+{
+    const u8 step_up[] = {0x00u, 30u, 10u, 0x00u};
+
+    fixture_init(NULL);
+    boot_ready();
+    t_onoff = 1u;
+    g_level.current_level = 0x40u;
+    assert(dispatch_sourced(0x1111u, 7u, ZCL_CMD_LEVEL_STEP, step_up,
+                            (u16)sizeof(step_up)) == ZCL_STA_SUCCESS);
+    assert(g_level.target == 0x40u + 30u);
+    /* APS/MAC retry: same source, TSN and payload inside 350 ms. */
+    pump_ms(200u);
+    assert(dispatch_sourced(0x1111u, 7u, ZCL_CMD_LEVEL_STEP, step_up,
+                            (u16)sizeof(step_up)) == ZCL_STA_SUCCESS);
+    assert(g_ctx.stats.dup_suppressed == 1u);
+    assert(g_ctx.stats.step == 1u);
+    assert(g_level.target == 0x40u + 30u);
+    /* Paired remote frames every second carry new TSNs: never dropped. */
+    assert(dispatch_sourced(0x1111u, 8u, ZCL_CMD_LEVEL_STEP, step_up,
+                            (u16)sizeof(step_up)) == ZCL_STA_SUCCESS);
+    assert(g_ctx.stats.step == 2u);
+    /* The same frame again after the window is a real command. */
+    pump_ms(400u);
+    assert(dispatch_sourced(0x1111u, 8u, ZCL_CMD_LEVEL_STEP, step_up,
+                            (u16)sizeof(step_up)) == ZCL_STA_SUCCESS);
+    assert(g_ctx.stats.step == 3u);
+    assert(g_ctx.stats.dup_suppressed == 1u);
+    assert(g_ctx.stats.last_src_addr == 0x1111u);
+    assert(g_ctx.stats.last_tsn == 8u);
+}
+
+static void test_ed010_native_and_assisted_steps_either_order(void)
+{
+    const u8 native[] = {0x00u, 30u, 10u, 0x00u};   /* 30 units / 1.0 s */
+    const u8 assisted[] = {0x00u, 72u, 11u, 0x00u}; /* 72 units / 1.1 s */
+
+    fixture_init(NULL);
+    boot_ready();
+    t_onoff = 1u;
+    g_level.current_level = 0x20u;
+    /* Same TSN from two sources is not a duplicate. */
+    assert(dispatch_sourced(0x2222u, 1u, ZCL_CMD_LEVEL_STEP, native,
+                            (u16)sizeof(native)) == ZCL_STA_SUCCESS);
+    assert(dispatch_sourced(0x0000u, 1u, ZCL_CMD_LEVEL_STEP, assisted,
+                            (u16)sizeof(assisted)) == ZCL_STA_SUCCESS);
+    assert(g_ctx.stats.step == 2u && g_ctx.stats.dup_suppressed == 0u);
+    /* No queue: the later command restarts from the level reached now. */
+    assert(g_level.target == 0x20u + 72u);
+    pump_ms(1200u);
+    assert(g_level.mode == GLSD301P_LEVEL_IDLE);
+    assert(g_level.current_level == 0x20u + 72u);
+
+    assert(dispatch_sourced(0x0000u, 2u, ZCL_CMD_LEVEL_STEP, assisted,
+                            (u16)sizeof(assisted)) == ZCL_STA_SUCCESS);
+    assert(dispatch_sourced(0x2222u, 2u, ZCL_CMD_LEVEL_STEP, native,
+                            (u16)sizeof(native)) == ZCL_STA_SUCCESS);
+    assert(g_ctx.stats.step == 4u);
+    pump_ms(1200u);
+    assert(g_level.mode == GLSD301P_LEVEL_IDLE);
+    assert(g_level.current_level == 0x20u + 72u + 30u);
+    assert(t_onoff == 1u);
+}
+
+static void test_ed010_stop_freezes_and_late_duplicate_dropped(void)
+{
+    const u8 move_up[] = {0x00u, 65u};
+    const u8 move_down[] = {0x01u, 65u};
+    u8 frozen;
+
+    fixture_init(NULL);
+    boot_ready();
+    t_onoff = 1u;
+    g_level.current_level = 0x40u;
+    assert(dispatch_sourced(0x3333u, 20u, ZCL_CMD_LEVEL_MOVE, move_up,
+                            (u16)sizeof(move_up)) == ZCL_STA_SUCCESS);
+    pump_ms(200u);
+    assert(dispatch_sourced(0x3333u, 21u, ZCL_CMD_LEVEL_STOP, NULL, 0u) ==
+           ZCL_STA_SUCCESS);
+    assert(g_level.mode == GLSD301P_LEVEL_IDLE);
+    frozen = g_level.current_level;
+    /* Frozen at the release moment: 200 ms at 65 levels/s is 13 levels. */
+    assert(frozen >= 0x40u + 12u && frozen <= 0x40u + 14u);
+    assert(g_ctx.stats.stop == 1u);
+    /* A late retry of the Move must not restart the ramp. */
+    pump_ms(100u);
+    assert(dispatch_sourced(0x3333u, 20u, ZCL_CMD_LEVEL_MOVE, move_up,
+                            (u16)sizeof(move_up)) == ZCL_STA_SUCCESS);
+    assert(g_level.mode == GLSD301P_LEVEL_IDLE);
+    assert(g_ctx.stats.dup_suppressed == 1u);
+    /* A Stop is never suppressed, even as an exact repeat. */
+    assert(dispatch_sourced(0x3333u, 21u, ZCL_CMD_LEVEL_STOP, NULL, 0u) ==
+           ZCL_STA_SUCCESS);
+    assert(g_ctx.stats.stop == 2u);
+    pump_ms(500u);
+    assert(g_level.current_level == frozen);
+
+    /* Direction reversal with a reused TSN is a new command. */
+    assert(dispatch_sourced(0x3333u, 30u, ZCL_CMD_LEVEL_MOVE, move_up,
+                            (u16)sizeof(move_up)) == ZCL_STA_SUCCESS);
+    pump_ms(200u);
+    assert(dispatch_sourced(0x3333u, 30u, ZCL_CMD_LEVEL_MOVE, move_down,
+                            (u16)sizeof(move_down)) == ZCL_STA_SUCCESS);
+    assert(g_level.mode == GLSD301P_LEVEL_MOVE);
+    assert(g_level.direction_up == 0u);
+    frozen = g_level.current_level;
+    pump_ms(200u);
+    assert(g_level.current_level < frozen);
+}
+
+static void test_ed010_full_range_wall_ramp(void)
+{
+    const u8 move_up[] = {0x00u, 65u};
+    const u8 move_down[] = {0x01u, 65u};
+
+    fixture_init(NULL);
+    boot_ready();
+    t_onoff = 1u;
+    g_level.current_level = DISPATCH_MIN_LEVEL;
+    /* 252 levels at 65 levels/s: about 3.9 s, ending exactly at max. */
+    assert(dispatch_sourced(0x4444u, 1u, ZCL_CMD_LEVEL_MOVE, move_up,
+                            (u16)sizeof(move_up)) == ZCL_STA_SUCCESS);
+    pump_ms(3700u);
+    assert(g_level.current_level < DISPATCH_MAX_LEVEL);
+    pump_ms(400u);
+    assert(g_level.current_level == DISPATCH_MAX_LEVEL);
+    assert(dispatch_sourced(0x4444u, 2u, ZCL_CMD_LEVEL_MOVE, move_down,
+                            (u16)sizeof(move_down)) == ZCL_STA_SUCCESS);
+    pump_ms(4100u);
+    assert(g_level.current_level == DISPATCH_MIN_LEVEL);
+    /* Plain Move never switches power at either end. */
+    assert(t_onoff == 1u);
+    assert(g_ctx.stats.max_interp_gap_ms <= 100u);
+}
+
 int main(int argc, char **argv)
 {
     unsigned int i;
@@ -5119,6 +5288,10 @@ int main(int argc, char **argv)
     test_cluster_via_root_dispatch();
     test_r23_host_foundation_layout();
     test_q1_admission_ordering();
+    test_ed010_retry_dedup_and_new_press();
+    test_ed010_native_and_assisted_steps_either_order();
+    test_ed010_stop_freezes_and_late_duplicate_dropped();
+    test_ed010_full_range_wall_ramp();
     printf("GLSD301P_ZCL_DISPATCH_SEQ=PASS\n");
     fflush(stdout);
     if (r9_r16_run_matrix(argv[0]) != 0) {
