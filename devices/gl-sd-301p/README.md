@@ -84,7 +84,15 @@ Changes against ED-009:
 
 Bench phases for it: `link`, `link-soak`, `reporting`, `dimming` and
 `comparison` in `tools/glsd301p_bench.py`. Installing it needs a separate
-owner approval for the exact artifact; the ED-009 OTA above is the rollback.
+owner approval for the exact artifact.
+
+Rollback: the ED-009 OTA above (SHA-256 `d93ed2f8…3e3fd9`; the CI artifact has
+expired, a private copy was re-hashed on 2026-12-14 and matches). ED-009 →
+ED-010 → ED-009 is a downgrade by file version; the pinned OTA client accepts
+any different file version (the WWAH downgrade lock is not built), but the
+Zigbee2MQTT index must offer the lower version explicitly. Check that offer
+read-only before installing ED-010. Baseline the ED-009 unit with the bench
+(`baseline`, `soak`) first so `comparison` has evidence to compare.
 
 The sections below are historical: they describe the earlier PR #6 candidate.
 
