@@ -55,13 +55,11 @@
 /*
  * Adaptive rejoin parent (ED-010). The build script sets this to 1 only
  * when tc32-elf-nm proves the pinned libzb_ed.a rejoin code reads the
- * SDK global below; otherwise the feature is compiled out.
+ * SDK global PRE_PARENT_FIRST_WHEN_REJOIN (declared in nwk.h); otherwise
+ * the feature is compiled out.
  */
 #ifndef GLSD301P_ADAPTIVE_PARENT
 #define GLSD301P_ADAPTIVE_PARENT 0
-#endif
-#if GLSD301P_ADAPTIVE_PARENT
-extern bool PRE_PARENT_FIRST_WHEN_REJOIN;
 #endif
 
 /*
@@ -93,15 +91,19 @@ static u8 g_zcl_online;
 
 /* Independent implementation identity; hardware/stack lineage remains explicit. */
 static u8 g_basic_zcl_version = 0x03u;
-static u8 g_basic_app_version = 0x0Au;
+static u8 g_basic_app_version = 0x0Bu;
 static u8 g_basic_stack_version = 0x02u;
 static u8 g_basic_hw_version = 0x02u;
 static u8 g_basic_power_source = POWER_SOURCE_MAINS_1_PHASE;
 static u8 g_basic_device_enabled = TRUE;
 static u8 g_basic_mfr_name[] = {8,'a','n','a','l','i','e','n','x'};
 static u8 g_basic_model_id[] = {13,'G','L','-','S','D','-','3','0','1','P','-','E','D'};
-static u8 g_basic_date_code[] = {8,'2','0','2','6','1','1','1','3'};
-static u8 g_basic_sw_build_id[] = {11,'G','L','S','D','-','E','D','-','0','0','9'};
+/* UTC date of the built commit, injected by tools/build_glsd301p_ed_tc32.sh. */
+#ifndef GLSD301P_DATE_CODE_CHARS
+#error GLSD301P_DATE_CODE_CHARS must come from the build
+#endif
+static u8 g_basic_date_code[] = {8,GLSD301P_DATE_CODE_CHARS};
+static u8 g_basic_sw_build_id[] = {11,'G','L','S','D','-','E','D','-','0','1','0'};
 
 /*
  * RAM-only v2 health snapshot body for Basic:0xFF10. The length prefix is
