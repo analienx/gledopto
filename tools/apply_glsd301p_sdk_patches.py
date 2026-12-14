@@ -1434,6 +1434,44 @@ PATCHES = [
             },
         ],
     },
+    {
+        "id": "P8-report-restore-validate",
+        "relpath": "zigbee/zcl/zcl_nv.c",
+        "original_sha256": (
+            "0d1b793e79398bc4eb8c5e393142e522012ae337c0971035520a97b2f143966b"
+        ),
+        "patched_sha256": "0f6c35f2904cb037a34f111f5dccc1e1f58284e2eca883c0e8112ab8f0e853d1",
+        "marker": "GLSD301P P8",
+        "edits": [
+            {
+                "anchor": (
+                    '#include "zcl_include.h"\n'
+                ),
+                "replacement": (
+                    '#include "zcl_include.h"\n'
+                    '\n'
+                    '/* GLSD301P P8: application validator (glsd301p_telink_target.c). */\n'
+                    'extern u8 glsd301p_report_restore_accept(u8 readStatus);\n'
+                ),
+            },
+            {
+                "anchor": (
+                    '    st = nv_flashReadNew(1, NV_MODULE_ZCL, NV_ITEM_ZCL_REPORT, sizeof(zcl_reportingTab_t), (u8 *)&reportingTab);\n'
+                    '    for (u8 i = 0; i < reportingTab.reportNum; i++) {\n'
+                ),
+                "replacement": (
+                    '    st = nv_flashReadNew(1, NV_MODULE_ZCL, NV_ITEM_ZCL_REPORT, sizeof(zcl_reportingTab_t), (u8 *)&reportingTab);\n'
+                    '    /* GLSD301P P8: a failed read or an implausible table never reaches\n'
+                    '     * the reporting engine; the caller starts from a clean RAM table. */\n'
+                    '    if (!glsd301p_report_restore_accept((u8)st)) {\n'
+                    '        memset((u8 *)&reportingTab, 0, sizeof(reportingTab));\n'
+                    '        return (st == NV_SUCC) ? NV_CHECK_SUM_ERROR : st;\n'
+                    '    }\n'
+                    '    for (u8 i = 0; i < reportingTab.reportNum; i++) {\n'
+                ),
+            },
+        ],
+    },
 ]
 
 

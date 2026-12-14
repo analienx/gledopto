@@ -43,6 +43,22 @@ defs=(
   -DMCU_STARTUP_8258=1
 )
 telink_first=(-D_SIZE_T -D_SIZE_T_ -D__SIZE_T -D__SIZE_T__)
+
+# ED-010 adaptive rejoin parent: usable only if the pinned ED stack archive
+# itself reads PRE_PARENT_FIRST_WHEN_REJOIN (an undefined reference from a
+# NWK/rejoin object). Otherwise the feature is compiled out and recorded as
+# unavailable; the build does not fail on it.
+pre_parent_objs="$("$TC32_NM" -A "$SDK/zigbee/lib/tc32/libzb_ed.a" 2>/dev/null \
+  | awk '$NF == "PRE_PARENT_FIRST_WHEN_REJOIN" && $(NF-1) == "U" {print $1}' \
+  | sed 's/:$//' | sort -u | tr '\n' ' ')"
+if printf '%s' "$pre_parent_objs" | grep -Eiq '(nwk|rejoin)[^ ]*\.o'; then
+  adaptive_parent=AVAILABLE
+  defs+=(-DGLSD301P_ADAPTIVE_PARENT=1)
+else
+  adaptive_parent=UNAVAILABLE
+  defs+=(-DGLSD301P_ADAPTIVE_PARENT=0)
+fi
+echo "ADAPTIVE_PARENT=$adaptive_parent consumers=[${pre_parent_objs% }]"
 cflags=(-O2 -ffunction-sections -fdata-sections -fshort-enums -finline-small-functions -std=gnu99 -funsigned-char -fshort-wchar -fms-extensions -fpack-struct -nostartfiles -nostdlib)
 asflags=(-fomit-frame-pointer -fshort-enums -fdata-sections -ffunction-sections)
 
@@ -127,6 +143,9 @@ app_sources=(
   "$CORE/glsd301p_health.c"
   "$CORE/glsd301p_stack_nv.c"
   "$CORE/glsd301p_startup.c"
+  "$CORE/glsd301p_link_manager.c"
+  "$CORE/glsd301p_link_diagnostics.c"
+  "$CORE/glsd301p_reporting.c"
   "$TARGET/glsd301p_telink_inert_glue.c"
   "$TARGET/glsd301p_telink_link_sentinels.c"
   "$TARGET/glsd301p_telink_target.c"
@@ -198,8 +217,27 @@ fi
 grep -q 'glsd301p_zcl_onoff_command' "$TARGET/glsd301p_telink_target.c" || {
   echo 'ERROR: OnOff callback is not delegated to shared command policy' >&2; exit 1;
 }
-grep -q 'glsd301p_zcl_level_command' "$TARGET/glsd301p_telink_target.c" || {
-  echo 'ERROR: Level callback is not delegated to shared command policy' >&2; exit 1;
+grep -q 'glsd301p_zcl_level_command_from(&g_zcl_ctx, &src' "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: Level callback is not delegated (with source identity) to shared command policy' >&2; exit 1;
+}
+# ED-010 link/reporting wiring: 0xFF12 is a read-only RAM attribute; the
+# keepalive only verifies/sets the poll rate from the owned 1 s tick; the
+# report engine is serviced from that tick only (never per Level tick);
+# reporting restores through SDK patch P8 after zcl_register.
+grep -q 'GLSD301P_LINK_DIAG_ATTR_ID, ZCL_DATA_TYPE_OCTET_STR, ACCESS_CONTROL_READ, g_basic_link' "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: Basic:0xFF12 must be a read-only octet string' >&2; exit 1;
+}
+[[ "$(grep -c 'zb_setPollRate(' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
+  echo 'ERROR: target must contain exactly one poll-rate set site (keepalive)' >&2; exit 1;
+}
+[[ "$(grep -c 'report_handler()' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
+  echo 'ERROR: report engine must be serviced from exactly one site' >&2; exit 1;
+}
+if grep -q 'report_handler\|zb_setPollRate' "$CORE/glsd301p_control.c" "$CORE/glsd301p_timer_events.c"; then
+  echo 'ERROR: reporting/poll control reached the Level/IO path' >&2; exit 1
+fi
+awk '/zcl_register\(GLSD301P_ENDPOINT/{r=NR} /glsd_reporting_init\(\);/{if (r && NR>r) ok=1} END{exit !ok}' "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: reporting must be initialised after zcl_register' >&2; exit 1;
 }
 [[ "$(grep -co 'zb_rejoinReqWithBackOff' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
   echo 'ERROR: target must contain exactly one rejoin start site' >&2; exit 1;
@@ -628,7 +666,14 @@ for sym in \
   glsd301p_timer_io_start \
   glsd301p_timer_retry_start_oneshot \
   glsd301p_zcl_onoff_command \
-  glsd301p_zcl_level_command \
+  glsd301p_zcl_level_command_from \
+  glsd301p_link_tick \
+  glsd301p_link_note_poll_rate \
+  glsd301p_link_diag_encode \
+  glsd301p_reporting_table_valid \
+  glsd301p_report_restore_accept \
+  zcl_reportingTabInit \
+  report_handler \
   glsd301p_rejoin_init \
   glsd301p_health_snapshot \
   glsd301p_timer_health_start \
@@ -698,6 +743,11 @@ PY
   echo OTA_CLIENT_QUERY=AFTER_JOIN_AND_FAILED_TRANSFER_43200S_SDK_P7_NO_STUCK_DOWNLOAD
   echo HEALTH_SNAPSHOT=RAM_V2_48B_BASIC_0xFF10_READONLY_1S_OWNED
   echo SUPPLY_SNAPSHOT=RAM_V1_10B_BASIC_0xFF11_READONLY_BOOT_AND_SAVE_SAMPLES
+  echo LINK_SNAPSHOT=RAM_V1_64B_BASIC_0xFF12_READONLY_1S_OWNED
+  echo KEEPALIVE=POLL_RATE_MAX_60000MS_VERIFY_60S_RETRY_5_15_60S_KEEP_FASTER_SUSPEND_REJOIN_OTA
+  echo "ADAPTIVE_PARENT=$adaptive_parent"
+  echo REPORTING=SDK_TABLE_8_P8_VALIDATED_RESTORE_DEFAULTS_MISSING_ONLY_ONOFF_0_600_LEVEL_1_600_1_SERVICE_1S
+  echo LEVEL_TICK=40MS_ADVANCE_TO_NOW_DEDUP_8_350MS
   echo DEV_IDENTITY=GLSD-ED-009_APP_BUILD_0A_FILE_VERSION_0x7F0A0001_DATE_20261113
   python3 - "$DIR/sdk-patches.json" <<'PY'
 import json, sys

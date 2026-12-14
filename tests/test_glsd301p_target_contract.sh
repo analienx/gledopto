@@ -260,6 +260,20 @@ require_source 'in\.connectivity = glsd301p_rejoin_health_byte' 'connectivity st
 require_source 'ACCESS_CONTROL_READ \| ACCESS_CONTROL_WRITE, &g_startup.policy' 'StartUpOnOff is writable'
 require_source 'GLSD301P_NV_ITEM_STARTUP' 'startup uses private ZCL NV item'
 require_source 'g_control.boot_on = glsd301p_startup_boot_on' 'startup enters guarded restore'
+# ED-010: Basic:0xFF12 link snapshot is read-only RAM; reporting restores
+# only through the validating SDK patch P8.
+grep -Eq 'GLSD301P_LINK_DIAG_ATTR_ID, ZCL_DATA_TYPE_OCTET_STR, ACCESS_CONTROL_READ, g_basic_link' "$TARGET_SRC" || {
+  echo 'ERROR: Basic:0xFF12 link attribute entry missing or not read-only' >&2; exit 1;
+}
+if grep 'GLSD301P_LINK_DIAG_ATTR_ID' "$TARGET_SRC" | grep -Eq 'WRITE|REPORTABLE'; then
+  echo 'ERROR: link attribute must be read-only and never reported' >&2; exit 1
+fi
+grep -q '"id": "P8-report-restore-validate"' "$ROOT/tools/apply_glsd301p_sdk_patches.py" || {
+  echo 'ERROR: SDK patch P8 (validated reporting-table restore) missing' >&2; exit 1;
+}
+require_source 'u8 glsd301p_report_restore_accept\(u8 readStatus\)' 'P8 restore validator hook'
+echo 'TARGET_LINK_SNAPSHOT_READONLY=PASS'
+echo 'TARGET_REPORT_RESTORE_VALIDATED_P8=PASS'
 echo 'TARGET_FACTORY_NEW_COMMISSIONING=PASS'
 echo 'TARGET_RESET_GESTURE_AND_LEAVE_REBOOT=PASS'
 echo 'TARGET_LEAVE_ONLY_GESTURE_REBOOTS_NO_DORMANT=PASS'

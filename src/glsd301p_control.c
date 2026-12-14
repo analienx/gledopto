@@ -1,6 +1,7 @@
 #include "glsd301p_control.h"
 
 #include <stddef.h>
+#include <string.h>
 
 #include "glsd301p_hw_io.h"
 #include "glsd301p_timebase.h"
@@ -64,6 +65,8 @@ void glsd301p_control_init(glsd301p_control_ctx_t *ctx,
     ctx->reset_press_count = 0u;
     ctx->reset_last_press_ms = 0u;
     ctx->network_reset_requested = false;
+    memset(&ctx->stats, 0, sizeof(ctx->stats));
+    ctx->stats.last_src_addr = 0xFFFFu;
 
     if (level != NULL) {
         level->mode = GLSD301P_LEVEL_IDLE;
@@ -216,6 +219,7 @@ void glsd301p_control_level_cancel(glsd301p_control_ctx_t *ctx)
     ctx->level->remaining_time = 0u;
     ctx->level->trans_dur_ms = 0u;
     ctx->level->move_last_ms = 0u;
+    ctx->stats.tick_valid = false;
     glsd301p_timer_level_stop();
 }
 
@@ -234,10 +238,12 @@ static uint8_t glsd301p_control_apply_level(glsd301p_control_ctx_t *ctx,
                                             uint8_t level,
                                             uint8_t with_onoff,
                                             int8_t direction,
-                                            uint32_t now_ms)
+                                            uint32_t now_ms,
+                                            bool skip_same)
 {
     uint8_t frame[GLSD301P_CONTROL_FRAME_SIZE];
     bool output;
+    uint8_t ok;
 
     if (ctx == NULL || ctx->runtime == NULL) {
         return 0u;
@@ -276,11 +282,29 @@ static uint8_t glsd301p_control_apply_level(glsd301p_control_ctx_t *ctx,
         }
     }
 
-    return glsd301p_control_emit(
-        ctx,
-        glsd301p_runtime_core_apply_state(ctx->runtime, output, level,
-                                          ctx->min_level, false, frame),
-        frame, now_ms);
+    /* Interpolation samples that change nothing send no UART frame. */
+    if (skip_same && output == ctx->runtime->logical_output_enabled &&
+        level == ctx->runtime->current_level) {
+        ok = 1u;
+    } else {
+        ok = glsd301p_control_emit(
+                 ctx,
+                 glsd301p_runtime_core_apply_state(ctx->runtime, output, level,
+                                                   ctx->min_level, false,
+                                                   frame),
+                 frame, now_ms)
+                 ? 1u
+                 : 0u;
+    }
+    /* Command-to-output: admission until the first applied sample. */
+    if (ok != 0u && ctx->stats.cmd_pending) {
+        uint32_t delay = glsd301p_timebase_age_ms(ctx->stats.cmd_ms, now_ms);
+        ctx->stats.cmd_pending = false;
+        if (delay > ctx->stats.max_cmd_to_output_ms) {
+            ctx->stats.max_cmd_to_output_ms = delay;
+        }
+    }
+    return ok;
 }
 
 bool glsd301p_control_level_start_target(glsd301p_control_ctx_t *ctx,
@@ -296,7 +320,10 @@ bool glsd301p_control_level_start_target(glsd301p_control_ctx_t *ctx,
         return false;
     }
 
-    glsd301p_control_level_cancel(ctx);
+    glsd301p_control_level_freeze(ctx);
+    if (!glsd301p_control_ready(ctx)) {
+        return false;
+    }
     {
         /*
          * R20: below-min requests still clip here, but an accepted Move
@@ -321,7 +348,7 @@ bool glsd301p_control_level_start_target(glsd301p_control_ctx_t *ctx,
         target == ctx->level->current_level) {
         return glsd301p_control_apply_level(
                    ctx, target, with_onoff, ctx->level->target_dir,
-                   glsd301p_timebase_now_ms()) != 0u;
+                   glsd301p_timebase_now_ms(), false) != 0u;
     }
 
     ctx->level->mode = GLSD301P_LEVEL_TARGET;
@@ -335,14 +362,16 @@ bool glsd301p_control_level_start_target(glsd301p_control_ctx_t *ctx,
         !ctx->runtime->logical_output_enabled) {
         /*
          * R21: a real accepted increase takes effect at admission,
-         * before dispatch returns — not at the first 100 ms timer
+         * before dispatch returns — not at the first Level timer
          * callback. Best-effort through the guarded path, mirroring
          * MOVE onset; equality/downward/plain commands never onset.
          */
         (void)glsd301p_control_apply_level(ctx, ctx->level->current_level,
                                            1u, 1,
-                                           glsd301p_timebase_now_ms());
+                                           glsd301p_timebase_now_ms(), false);
     }
+    ctx->stats.tick_valid = true;
+    ctx->stats.last_tick_ms = ctx->level->trans_start_ms;
     if (!glsd301p_timer_level_start(glsd301p_control_level_cb, ctx)) {
         glsd301p_control_level_cancel(ctx);
         return false;
@@ -362,7 +391,10 @@ bool glsd301p_control_level_start_move(glsd301p_control_ctx_t *ctx,
         return false;
     }
 
-    glsd301p_control_level_cancel(ctx);
+    glsd301p_control_level_freeze(ctx);
+    if (!glsd301p_control_ready(ctx)) {
+        return false;
+    }
     if (rate == 0u) {
         return true;
     }
@@ -378,9 +410,11 @@ bool glsd301p_control_level_start_move(glsd301p_control_ctx_t *ctx,
     if (with_onoff && direction_up && !ctx->runtime->logical_output_enabled) {
         (void)glsd301p_control_apply_level(
             ctx, ctx->level->current_level, 1u, 1,
-            glsd301p_timebase_now_ms());
+            glsd301p_timebase_now_ms(), false);
     }
 
+    ctx->stats.tick_valid = true;
+    ctx->stats.last_tick_ms = ctx->level->move_last_ms;
     if (!glsd301p_timer_level_start(glsd301p_control_level_cb, ctx)) {
         glsd301p_control_level_cancel(ctx);
         return false;
@@ -388,11 +422,127 @@ bool glsd301p_control_level_start_move(glsd301p_control_ctx_t *ctx,
     return true;
 }
 
+/*
+ * Sample the running transition at now_ms without emitting. Sets *done
+ * when this sample completes it (target reached or MOVE bound). MOVE
+ * consumes the elapsed time into its accumulator.
+ */
+static uint8_t glsd301p_control_level_sample(glsd301p_control_ctx_t *ctx,
+                                             uint32_t now_ms, bool *done)
+{
+    glsd301p_level_state_t *lv = ctx->level;
+    uint8_t next = lv->current_level;
+
+    *done = false;
+    if (lv->mode == GLSD301P_LEVEL_TARGET) {
+        /*
+         * R4: bounded integer interpolation on elapsed time. Floor keeps
+         * the offset strictly below diff until the duration elapses, so
+         * small deltas cannot finish early and nothing overshoots:
+         * diff * elapsed <= 254 * 6553499 < 2^32, offset <= 254.
+         */
+        uint32_t elapsed = glsd301p_timebase_age_ms(lv->trans_start_ms,
+                                                    now_ms);
+        uint16_t diff = lv->trans_origin > lv->target
+                            ? (uint16_t)(lv->trans_origin - lv->target)
+                            : (uint16_t)(lv->target - lv->trans_origin);
+        uint32_t offset;
+
+        if (lv->current_level == lv->target ||
+            elapsed >= lv->trans_dur_ms) {
+            lv->remaining_time = 0u;
+            *done = true;
+            return lv->target;
+        }
+        offset = (uint32_t)diff * elapsed / lv->trans_dur_ms;
+        next = lv->trans_origin > lv->target
+                   ? (uint8_t)((uint32_t)lv->trans_origin - offset)
+                   : (uint8_t)((uint32_t)lv->trans_origin + offset);
+        lv->remaining_time =
+            (uint16_t)((lv->trans_dur_ms - elapsed + 99u) / 100u);
+        *done = (next == lv->target);
+        return next;
+    }
+
+    if (lv->mode == GLSD301P_LEVEL_MOVE) {
+        /*
+         * R4: the ZCL rate (levels/second) integrates over elapsed ms
+         * with a milli-level remainder, so a 40 ms cadence loses no
+         * fraction. Divide-first keeps every product in u32 for any gap:
+         * whole seconds * rate <= 4294967 * 255 < 2^32. Delta saturates
+         * at 0xFF: any larger step hits a bound below.
+         */
+        uint32_t elapsed = glsd301p_timebase_age_ms(lv->move_last_ms,
+                                                    now_ms);
+        uint32_t delta = (elapsed / 1000u) * (uint32_t)lv->rate;
+        uint8_t step;
+
+        lv->move_last_ms = now_ms;
+        lv->rate_accum_milli += (uint32_t)lv->rate * (elapsed % 1000u);
+        delta += lv->rate_accum_milli / 1000u;
+        lv->rate_accum_milli %= 1000u;
+        step = delta > 0xFFu ? 0xFFu : (uint8_t)delta;
+        if (lv->direction_up) {
+            next = glsd301p_control_clamp_level(
+                ctx, (uint16_t)lv->current_level + step);
+        } else {
+            next = lv->current_level > step
+                       ? (uint8_t)(lv->current_level - step)
+                       : ctx->min_level;
+        }
+        *done = (lv->direction_up && next >= ctx->max_level) ||
+                (!lv->direction_up && next <= ctx->min_level);
+        return next;
+    }
+
+    *done = true;
+    return next;
+}
+
+/*
+ * Apply one sample of the running transition. Returns false when the
+ * transition ended here (finished, or the guarded emit failed); the
+ * transition is then already cancelled.
+ */
+static bool glsd301p_control_level_advance(glsd301p_control_ctx_t *ctx,
+                                           uint32_t now_ms)
+{
+    bool done;
+    uint8_t next;
+    int8_t direction;
+
+    if (ctx->level->mode == GLSD301P_LEVEL_IDLE) {
+        glsd301p_control_level_cancel(ctx);
+        return false;
+    }
+    next = glsd301p_control_level_sample(ctx, now_ms, &done);
+    direction = ctx->level->mode == GLSD301P_LEVEL_TARGET
+                    ? ctx->level->target_dir
+                    : (ctx->level->direction_up ? 1 : -1);
+    if (glsd301p_control_apply_level(ctx, next, ctx->level->with_onoff,
+                                     direction, now_ms, true) == 0u ||
+        done) {
+        glsd301p_control_level_cancel(ctx);
+        return false;
+    }
+    return true;
+}
+
+void glsd301p_control_level_freeze(glsd301p_control_ctx_t *ctx)
+{
+    if (ctx == NULL || ctx->level == NULL) {
+        return;
+    }
+    if (ctx->level->mode != GLSD301P_LEVEL_IDLE && glsd301p_control_ready(ctx)) {
+        (void)glsd301p_control_level_advance(ctx, glsd301p_timebase_now_ms());
+    }
+    glsd301p_control_level_cancel(ctx);
+}
+
 int glsd301p_control_level_cb(void *data)
 {
     glsd301p_control_ctx_t *ctx = (glsd301p_control_ctx_t *)data;
     uint32_t now_ms;
-    uint8_t next;
 
     if (ctx == NULL || ctx->level == NULL) {
         return 0;
@@ -404,105 +554,15 @@ int glsd301p_control_level_cb(void *data)
         glsd301p_control_level_cancel(ctx);
         return -1;
     }
-    if (ctx->level->mode == GLSD301P_LEVEL_IDLE) {
-        glsd301p_control_level_cancel(ctx);
-        return -1;
+    if (ctx->stats.tick_valid) {
+        uint32_t gap = glsd301p_timebase_age_ms(ctx->stats.last_tick_ms,
+                                                now_ms);
+        if (gap > ctx->stats.max_interp_gap_ms) {
+            ctx->stats.max_interp_gap_ms = gap;
+        }
     }
-    next = ctx->level->current_level;
-
-    if (ctx->level->mode == GLSD301P_LEVEL_TARGET) {
-        if (ctx->level->current_level == ctx->level->target) {
-            glsd301p_control_level_cancel(ctx);
-            return -1;
-        }
-        /*
-         * R4: bounded integer interpolation on elapsed time. Floor keeps
-         * the offset strictly below diff until the duration elapses, so
-         * small deltas cannot finish early and nothing overshoots:
-         * diff * elapsed <= 254 * 6553499 < 2^32, offset <= 254.
-         */
-        {
-            uint32_t elapsed = glsd301p_timebase_age_ms(
-                ctx->level->trans_start_ms, now_ms);
-            uint16_t diff;
-            uint32_t offset;
-            diff = ctx->level->trans_origin > ctx->level->target
-                       ? (uint16_t)(ctx->level->trans_origin -
-                                    ctx->level->target)
-                       : (uint16_t)(ctx->level->target -
-                                    ctx->level->trans_origin);
-            if (elapsed >= ctx->level->trans_dur_ms) {
-                next = ctx->level->target;
-                ctx->level->remaining_time = 0u;
-            } else {
-                offset = (uint32_t)diff * elapsed /
-                         ctx->level->trans_dur_ms;
-                if (ctx->level->trans_origin > ctx->level->target) {
-                    next = (uint8_t)((uint32_t)ctx->level->trans_origin -
-                                     offset);
-                } else {
-                    next = (uint8_t)((uint32_t)ctx->level->trans_origin +
-                                     offset);
-                }
-                ctx->level->remaining_time = (uint16_t)(
-                    (ctx->level->trans_dur_ms - elapsed + 99u) / 100u);
-            }
-        }
-        if (glsd301p_control_apply_level(
-                ctx, next, ctx->level->with_onoff,
-                ctx->level->target_dir,
-                now_ms) == 0u) {
-            glsd301p_control_level_cancel(ctx);
-            return -1;
-        }
-        if (next == ctx->level->target) {
-            glsd301p_control_level_cancel(ctx);
-            return -1;
-        }
-        return 0;
-    }
-
-    if (ctx->level->mode == GLSD301P_LEVEL_MOVE) {
-        /*
-         * R4: the ZCL rate (levels/second) integrates over elapsed ms.
-         * Divide-first keeps every product in u32 for any gap:
-         * whole seconds * rate <= 4294967 * 255 < 2^32. Delta saturates
-         * at 0xFF: any larger step hits a bound below.
-         */
-        uint32_t elapsed = glsd301p_timebase_age_ms(
-            ctx->level->move_last_ms, now_ms);
-        uint32_t delta = (elapsed / 1000u) * (uint32_t)ctx->level->rate;
-        uint8_t step;
-        ctx->level->move_last_ms = now_ms;
-        ctx->level->rate_accum_milli +=
-            (uint32_t)ctx->level->rate * (elapsed % 1000u);
-        delta += ctx->level->rate_accum_milli / 1000u;
-        ctx->level->rate_accum_milli %= 1000u;
-        step = delta > 0xFFu ? 0xFFu : (uint8_t)delta;
-        if (ctx->level->direction_up) {
-            next = glsd301p_control_clamp_level(
-                ctx, (uint16_t)ctx->level->current_level + step);
-        } else {
-            next = ctx->level->current_level > step
-                       ? (uint8_t)(ctx->level->current_level - step)
-                       : ctx->min_level;
-        }
-        if (glsd301p_control_apply_level(ctx, next, ctx->level->with_onoff,
-                                         ctx->level->direction_up ? 1 : -1,
-                                         now_ms) == 0u) {
-            glsd301p_control_level_cancel(ctx);
-            return -1;
-        }
-        if ((ctx->level->direction_up && next >= ctx->max_level) ||
-            (!ctx->level->direction_up && next <= ctx->min_level)) {
-            glsd301p_control_level_cancel(ctx);
-            return -1;
-        }
-        return 0;
-    }
-
-    glsd301p_control_level_cancel(ctx);
-    return -1;
+    ctx->stats.last_tick_ms = now_ms;
+    return glsd301p_control_level_advance(ctx, now_ms) ? 0 : -1;
 }
 
 void glsd301p_control_io_step(glsd301p_control_ctx_t *ctx,

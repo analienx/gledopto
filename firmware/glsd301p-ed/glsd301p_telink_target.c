@@ -12,7 +12,10 @@
 #include "glsd301p_control.h"
 #include "glsd301p_health.h"
 #include "glsd301p_hw_io.h"
+#include "glsd301p_link_diagnostics.h"
+#include "glsd301p_link_manager.h"
 #include "glsd301p_rejoin.h"
+#include "glsd301p_reporting.h"
 #include "glsd301p_runtime_core.h"
 #include "glsd301p_stack_nv.h"
 #include "glsd301p_startup.h"
@@ -49,6 +52,17 @@
 /* How long an associated device waits for its network key. The SDK default
  * of 2 s leaves no margin for a multi-hop trust-centre round trip. */
 #define GLSD301P_NETWORK_KEY_WAIT_MS           10000u
+/*
+ * Adaptive rejoin parent (ED-010). The build script sets this to 1 only
+ * when tc32-elf-nm proves the pinned libzb_ed.a rejoin code reads the
+ * SDK global below; otherwise the feature is compiled out.
+ */
+#ifndef GLSD301P_ADAPTIVE_PARENT
+#define GLSD301P_ADAPTIVE_PARENT 0
+#endif
+#if GLSD301P_ADAPTIVE_PARENT
+extern bool PRE_PARENT_FIRST_WHEN_REJOIN;
+#endif
 
 /*
  * Thin target glue. All IO/Level/UART policy lives in the shared control
@@ -121,6 +135,17 @@ static u16 g_supply_min_mv = 0xFFFFu;
 static u16 g_supply_refused;
 static u8 g_supply_samples;
 
+/*
+ * RAM-only v1 link/dimming snapshot body for Basic:0xFF12 (layout in
+ * glsd301p_link_diagnostics.h). Read-only, never reported, never
+ * persisted; refreshed by the owned 1 s event. Read it on its own: with
+ * 0xFF10 in the same request the response no longer fits one frame.
+ */
+static u8 g_basic_link[1u + GLSD301P_LINK_DIAG_SIZE] = {GLSD301P_LINK_DIAG_SIZE};
+static glsd301p_link_t g_link;
+static bool g_reporting_init;
+static u16 g_report_restore_failures;
+
 /* SDK ev.c exception record: [0] line, [1] code. Fail-closed to zero. */
 extern volatile u16 T_evtExcept[4];
 
@@ -155,6 +180,7 @@ static const zclAttrInfo_t g_basic_attr_table[] = {
     {ZCL_ATTRID_BASIC_SW_BUILD_ID, ZCL_DATA_TYPE_CHAR_STR, ACCESS_CONTROL_READ, g_basic_sw_build_id},
     {GLSD301P_HEALTH_ATTR_ID, ZCL_DATA_TYPE_OCTET_STR, ACCESS_CONTROL_READ, g_basic_health},
     {GLSD301P_SUPPLY_ATTR_ID, ZCL_DATA_TYPE_OCTET_STR, ACCESS_CONTROL_READ, g_basic_supply},
+    {GLSD301P_LINK_DIAG_ATTR_ID, ZCL_DATA_TYPE_OCTET_STR, ACCESS_CONTROL_READ, g_basic_link},
     {ZCL_ATTRID_GLOBAL_CLUSTER_REVISION, ZCL_DATA_TYPE_UINT16, ACCESS_CONTROL_READ, (u8 *)&zcl_attr_global_clusterRevision},
 };
 
@@ -296,10 +322,17 @@ static status_t glsd_onoff_cb(zclIncomingAddrInfo_t *addr, u8 cmd_id, void *payl
 
 static status_t glsd_level_cb(zclIncomingAddrInfo_t *addr, u8 cmd_id, void *payload)
 {
+    glsd301p_zcl_src_t src;
+
     if (addr == NULL) {
         return ZCL_STA_INVALID_FIELD;
     }
-    return glsd301p_zcl_level_command(&g_zcl_ctx, addr->dstEp, cmd_id, payload);
+    /* Source identity keys the duplicate-retry filter. */
+    src.src_addr = addr->srcAddr;
+    src.src_ep = addr->srcEp;
+    src.tsn = addr->seqNum;
+    return glsd301p_zcl_level_command_from(&g_zcl_ctx, &src, addr->dstEp,
+                                           cmd_id, payload);
 }
 
 /*
@@ -335,9 +368,15 @@ static void glsd_arm_reboot(u8 delay_s);
 
 static void glsd_ota_event(u8 evt, u8 status)
 {
+    if (evt == OTA_EVT_START) {
+        /* Keepalive leaves the poll rate alone while a transfer runs. */
+        glsd301p_link_note_ota(&g_link, true);
+        return;
+    }
     if (evt != OTA_EVT_COMPLETE) {
         return;
     }
+    glsd301p_link_note_ota(&g_link, false);
     if (status == ZCL_STA_SUCCESS) {
         ota_mcuReboot();
         /*
@@ -503,6 +542,124 @@ static void glsd_note_joined(void)
 {
     /* Idempotent: the SDK only arms its query timer when none exists. */
     ota_queryStart(GLSD301P_OTA_QUERY_INTERVAL_S);
+    glsd301p_link_note_joined(&g_link, zb_getParentShortAddr(),
+                              glsd301p_timebase_now_ms());
+#if GLSD301P_ADAPTIVE_PARENT
+    /* Recovery over: the next one starts with the SDK default again. */
+    PRE_PARENT_FIRST_WHEN_REJOIN = TRUE;
+#endif
+}
+
+/*
+ * Keepalive: an rx-on-idle child still polls its parent so the parent keeps
+ * its child entry. Verify the stack's poll rate after every join and every
+ * 60 s; only a missing or slower rate is replaced by 60 s (a faster valid
+ * SDK rate is kept). Never while a rejoin, steering or OTA runs.
+ */
+static void glsd_link_keepalive(bool joined, uint32_t now_ms)
+{
+    uint32_t rate;
+    bool busy;
+
+    if (!joined) {
+        glsd301p_link_note_unjoined(&g_link);
+        return;
+    }
+    /* Parent change without a reported loss (joined edges come from BDB). */
+    if (g_link.joined) {
+        glsd301p_link_note_joined(&g_link, zb_getParentShortAddr(), now_ms);
+    }
+    busy = glsd301p_rejoin_state(&g_rejoin) != GLSD301P_REJOIN_IDLE;
+    if (!glsd301p_link_tick(&g_link, busy, now_ms)) {
+        return;
+    }
+    rate = glsd301p_link_note_poll_rate(&g_link, zb_getPollRate(), now_ms);
+    if (rate != 0u) {
+        glsd301p_link_note_poll_set(&g_link, rate,
+                                    zb_setPollRate(rate) == ZDO_SUCCESS,
+                                    now_ms);
+    }
+}
+
+/*
+ * SDK patch P8 hook, called by zcl_reportingTab_restore() right after the
+ * NV read and before the table is used. Accepts only a table this firmware
+ * could have written: see glsd301p_reporting_table_valid(). A missing item
+ * is a normal first boot; any other rejection is counted (Basic:0xFF12).
+ */
+static bool glsd_report_attr_ok(uint8_t endpoint, uint16_t cluster,
+                                uint16_t attr, uint8_t data_type)
+{
+    zclAttrInfo_t *info = zcl_findAttribute(endpoint, cluster, attr);
+
+    return info != NULL && (info->access & ACCESS_CONTROL_REPORTABLE) != 0u &&
+           info->type == data_type;
+}
+
+u8 glsd301p_report_restore_accept(u8 readStatus)
+{
+    glsd301p_report_entry_t entries[ZCL_REPORTING_TABLE_NUM];
+    u8 i;
+
+    if (readStatus == NV_SUCC) {
+        for (i = 0u; i < ZCL_REPORTING_TABLE_NUM; i++) {
+            const reportCfgInfo_t *e = &reportingTab.reportCfgInfo[i];
+            entries[i].used = e->used;
+            entries[i].endpoint = e->endPoint;
+            entries[i].cluster = e->clusterID;
+            entries[i].attr = e->attrID;
+            entries[i].data_type = e->dataType;
+            entries[i].min_s = e->minInterval;
+            entries[i].max_s = e->maxInterval;
+        }
+        if (glsd301p_reporting_table_valid(reportingTab.reportNum, entries,
+                                           ZCL_REPORTING_TABLE_NUM,
+                                           glsd_report_attr_ok)) {
+            return 1u;
+        }
+    } else if (readStatus == NV_ITEM_NOT_FOUND) {
+        return 0u;
+    }
+    if (g_report_restore_failures != 0xFFFFu) {
+        g_report_restore_failures++;
+    }
+    return 0u;
+}
+
+/*
+ * Restore (P8-validated) and fill only missing default entries: a
+ * coordinator's Configure Reporting always wins. An entry is written to NV
+ * only when it is missing, so a healthy table causes no flash write.
+ */
+static void glsd_reporting_init(void)
+{
+    u8 i;
+
+    zcl_reportingTabInit();
+    for (i = 0u; i < GLSD301P_REPORT_DEFAULTS; i++) {
+        const glsd301p_report_default_t *d = &glsd301p_report_defaults[i];
+        u8 change[REPORTABLE_CHANGE_MAX_ANALOG_SIZE];
+
+        memset(change, 0, sizeof(change));
+        change[0] = d->change;
+        (void)bdb_defaultReportingCfg(GLSD301P_ENDPOINT, HA_PROFILE_ID,
+                                      d->cluster, d->attr, d->min_s,
+                                      d->max_s, change);
+    }
+    g_reporting_init = true;
+}
+
+static void glsd_link_snapshot_now(uint32_t now_ms)
+{
+    glsd301p_link_diag_inputs_t in;
+
+    in.rx_on_idle = (ZB_PIB_RX_ON_WHEN_IDLE() != 0u);
+    in.reporting_init = g_reporting_init;
+    in.uptime_ms = now_ms;
+    in.report_restore_failures = g_report_restore_failures;
+    in.brightness = g_runtime.current_level;
+    glsd301p_link_diag_encode(&g_link, &g_control.stats, &in, now_ms,
+                              &g_basic_link[1]);
 }
 
 /* Wrap-safe oldest-stamp tracking for the pending/in-flight UART age. */
@@ -711,6 +868,14 @@ static void glsd_maintenance_tick(void)
         glsd301p_rejoin_note_steer_start_result(
             &g_rejoin, bdb_networkSteerStart() == BDB_STATE_IDLE);
     }
+
+    glsd_link_keepalive(joined, glsd301p_timebase_now_ms());
+    /* Reports: bounded to this 1 s tick, never per Level tick. */
+    if (glsd301p_reporting_should_service(
+            g_reporting_init, joined,
+            glsd301p_rejoin_state(&g_rejoin) == GLSD301P_REJOIN_IDLE)) {
+        report_handler();
+    }
 }
 
 static int glsd_health_cb(void *data)
@@ -718,6 +883,7 @@ static int glsd_health_cb(void *data)
     (void)data;
     glsd_health_snapshot_now(glsd301p_timebase_now_ms());
     glsd_maintenance_tick();
+    glsd_link_snapshot_now(glsd301p_timebase_now_ms());
     return 0;
 }
 
@@ -750,6 +916,11 @@ static void glsd_rejoin_start_attempt(bool from_retry_fire)
      * Anything but ZDO_SUCCESS is a rejected start and takes the owned 5 s
      * paced retry; accepted starts run under stack-owned backoff.
      */
+#if GLSD301P_ADAPTIVE_PARENT
+    /* After repeated losses, let the stack pick any parent this time. */
+    PRE_PARENT_FIRST_WHEN_REJOIN =
+        glsd301p_link_prefer_previous_parent(&g_link) ? TRUE : FALSE;
+#endif
     rc = zb_rejoinReqWithBackOff(zb_apsChannelMaskGet(), g_bdbAttrs.scanDuration);
     accepted = (rc == ZDO_SUCCESS);
     glsd301p_rejoin_note_start_result(&g_rejoin, accepted);
@@ -852,6 +1023,8 @@ static void glsd_bdb_commission_cb(u8 status, void *arg)
         return;
     }
     if (status == BDB_COMMISSION_STA_PARENT_LOST) {
+        (void)glsd301p_link_note_parent_lost(&g_link,
+                                             glsd301p_timebase_now_ms());
         action = glsd301p_bdb_handle_event(&g_rejoin,
                                            GLSD301P_BDB_PARENT_LOST,
                                            factory_new);
@@ -1041,6 +1214,8 @@ void user_init(bool isRetention)
                  sizeof(g_cluster_list) / sizeof(g_cluster_list[0]),
                  (zcl_specClusterInfo_t *)g_cluster_list);
     g_zcl_online = 1u;
+    /* After zcl_register: restore validation looks up the attributes. */
+    glsd_reporting_init();
 
     ota_init(OTA_TYPE_CLIENT, (af_simple_descriptor_t *)&g_simple_desc,
              &g_ota_info, &g_ota_cb);
@@ -1062,12 +1237,14 @@ void user_init(bool isRetention)
      * (glsd_ensure_maintenance_timer).
      */
     glsd301p_rejoin_init(&g_rejoin);
+    glsd301p_link_init(&g_link, GLSD301P_ADAPTIVE_PARENT != 0);
     g_reboot_countdown_s = 0u;
     g_reboot_uart_waits = 0u;
     g_reset_to_fn = false;
     g_ota_requery_pending = false;
     glsd301p_health_init(&g_health);
     glsd_health_snapshot_now(glsd301p_timebase_now_ms());
+    glsd_link_snapshot_now(glsd301p_timebase_now_ms());
     glsd_ensure_maintenance_timer();
     TRANSPORT_NETWORK_KEY_WAIT_TIME = GLSD301P_NETWORK_KEY_WAIT_MS;
     (void)bdb_init((af_simple_descriptor_t *)&g_simple_desc,

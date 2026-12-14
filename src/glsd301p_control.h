@@ -63,6 +63,48 @@ typedef struct {
     uint32_t move_last_ms;
 } glsd301p_level_state_t;
 
+/*
+ * ED-010 Level command bookkeeping (RAM only, reported through Basic
+ * 0xFF12). Counters saturate. The duplicate cache keeps the last
+ * GLSD301P_LEVEL_DEDUP_SLOTS accepted motion commands keyed by source
+ * address, source endpoint, command id, ZCL sequence number and the
+ * normalized payload; an exact repeat inside GLSD301P_LEVEL_DEDUP_MS is
+ * acknowledged without restarting the transition. Stop is never cached.
+ */
+#define GLSD301P_LEVEL_DEDUP_SLOTS 8u
+#define GLSD301P_LEVEL_DEDUP_MS 350u
+#define GLSD301P_LEVEL_DEDUP_PAYLOAD 4u
+
+typedef struct {
+    uint8_t used;
+    uint8_t src_ep;
+    uint8_t cmd_id;
+    uint8_t tsn;
+    uint16_t src_addr;
+    uint8_t payload[GLSD301P_LEVEL_DEDUP_PAYLOAD];
+    uint32_t at_ms;
+} glsd301p_level_cmd_key_t;
+
+typedef struct {
+    uint16_t move;
+    uint16_t step;
+    uint16_t move_to_level;
+    uint16_t stop;
+    uint16_t dup_suppressed;
+    uint16_t last_src_addr;
+    uint8_t last_src_ep;
+    uint8_t last_cmd_id;
+    uint8_t last_tsn;
+    bool cmd_pending;
+    uint32_t cmd_ms;
+    uint32_t max_cmd_to_output_ms;
+    bool tick_valid;
+    uint32_t last_tick_ms;
+    uint32_t max_interp_gap_ms;
+    uint8_t dedup_next;
+    glsd301p_level_cmd_key_t dedup[GLSD301P_LEVEL_DEDUP_SLOTS];
+} glsd301p_level_stats_t;
+
 typedef struct {
     glsd301p_runtime_core_t *runtime;
     glsd301p_uart_transport_t *transport;
@@ -100,6 +142,8 @@ typedef struct {
     uint8_t reset_press_count;
     uint32_t reset_last_press_ms;
     bool network_reset_requested;
+
+    glsd301p_level_stats_t stats;
 } glsd301p_control_ctx_t;
 
 #define GLSD301P_RESET_GESTURE_PRESSES 10u
@@ -167,7 +211,14 @@ bool glsd301p_control_level_start_move(glsd301p_control_ctx_t *ctx,
                                        uint8_t with_onoff);
 void glsd301p_control_level_cancel(glsd301p_control_ctx_t *ctx);
 
-/* Owned static 100 ms Level event callback. data must be the context. */
+/*
+ * Advance a running transition to now, emit that sample if it changes
+ * the output, then stop there (Stop, and the origin of any replacement).
+ * Idle or not-ready state only cancels.
+ */
+void glsd301p_control_level_freeze(glsd301p_control_ctx_t *ctx);
+
+/* Owned static Level event callback (GLSD301P_TIMER_LEVEL_MS). */
 int glsd301p_control_level_cb(void *data);
 
 /*
