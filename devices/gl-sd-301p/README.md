@@ -84,7 +84,14 @@ Changes against ED-009:
 
 Bench phases for it: `link`, `link-soak`, `reporting`, `dimming` and
 `comparison` in `tools/glsd301p_bench.py`. Installing it needs a separate
-owner approval for the exact artifact.
+owner approval for the exact artifact: the OTA from the PR-head CI run, named
+by commit SHA. The dateCode follows the commit date, so a rebased or squashed
+commit builds different bytes and needs its own CI artifact.
+
+Upgrade index: as for ED-009, one entry with min/max fileVersion = the
+installed ED-009 `0x7F0A0001` and no hardwareVersion keys (the Telink query
+carries none). `glsd301p_final_preflight.py` models only the stock-to-custom
+conversion and does not apply to this upgrade.
 
 Rollback: the ED-009 OTA above (SHA-256 `d93ed2f8…3e3fd9`; the CI artifact has
 expired, a private copy was re-hashed on 2026-12-14 and matches). ED-009 →

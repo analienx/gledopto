@@ -108,6 +108,9 @@ bool glsd301p_link_note_parent_lost(glsd301p_link_t *link, uint32_t now_ms)
 
     link->joined = false;
     link->keepalive_verified = false;
+    /* No transfer survives without a parent; never let a missed OTA
+     * callback hold keepalive off. */
+    link->ota_active = false;
     link->recovery_active = true;
     link->recovery_started_ms = now_ms;
     link->last_loss_ms = now_ms;
@@ -150,6 +153,7 @@ void glsd301p_link_note_unjoined(glsd301p_link_t *link)
     }
     link->joined = false;
     link->keepalive_verified = false;
+    link->ota_active = false;
 }
 
 void glsd301p_link_note_ota(glsd301p_link_t *link, bool active)

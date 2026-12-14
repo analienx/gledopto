@@ -254,6 +254,9 @@ class BenchTests(unittest.TestCase):
         self.assertIn("no Level", bench.dimming_verdict(b, self._link(5000))[0])
         self.assertIn("command-to-output", bench.dimming_verdict(b, self._link(5000, level={"move": 1, "max_cmd_to_output_ms": 81}))[0])
         self.assertIn("gap", bench.dimming_verdict(b, self._link(5000, level={"move": 1, "max_interp_gap_ms": 101}))[0])
+        old_spike = self._link(1000, level={"max_interp_gap_ms": 150})
+        self.assertIn("predates", bench.dimming_verdict(old_spike, self._link(5000, level={"move": 1, "max_interp_gap_ms": 150}))[0])
+        self.assertIn("exceeds", bench.dimming_verdict(old_spike, self._link(5000, level={"move": 1, "max_interp_gap_ms": 160}))[0])
 
     def test_spontaneous_report_ignores_retained_reads_and_other_devices(self):
         c = FakeConnection(lambda *a: None)

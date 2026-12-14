@@ -561,13 +561,16 @@ def dimming_verdict(before, after):
         return "device reset during the dimming window", {}
     keys = ("move", "step", "move_to_level", "stop", "dup_suppressed")
     delta = {k: after["level"][k] - before["level"][k] for k in keys}
-    gap, out = after["level"]["max_interp_gap_ms"], after["level"]["max_cmd_to_output_ms"]
     if not any(delta[k] for k in keys[:4]):
         return "no Level command reached the firmware", delta
-    if out > MAX_CMD_TO_OUTPUT_MS:
-        return f"command-to-output {out} ms exceeds {MAX_CMD_TO_OUTPUT_MS} ms", delta
-    if gap > MAX_INTERP_GAP_MS:
-        return f"interpolation gap {gap} ms exceeds {MAX_INTERP_GAP_MS} ms", delta
+    # The firmware keeps since-boot maxima: only a rise belongs to this window.
+    for name, limit, label in (("max_cmd_to_output_ms", MAX_CMD_TO_OUTPUT_MS, "command-to-output"),
+                               ("max_interp_gap_ms", MAX_INTERP_GAP_MS, "interpolation gap")):
+        was, now = before["level"][name], after["level"][name]
+        if now > was and now > limit:
+            return f"{label} {now} ms exceeds {limit} ms", delta
+        if now == was and was > limit:
+            return f"inconclusive: {label} maximum {was} ms predates the window", delta
     return "", delta
 
 

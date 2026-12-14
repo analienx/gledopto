@@ -89,6 +89,16 @@ static void test_keepalive_suspended_busy_and_ota(void)
     assert(glsd301p_link_tick(&l, false, 100000u));
     glsd301p_link_note_unjoined(&l);
     assert(!glsd301p_link_tick(&l, false, 200000u));
+
+    /* OTA start, parent lost, rejoin with no OTA callback: keepalive
+     * must resume instead of staying suspended until reboot. */
+    glsd301p_link_note_joined(&l, 0x2222u, 300000u);
+    glsd301p_link_note_ota(&l, true);
+    assert(!glsd301p_link_tick(&l, false, 400000u));
+    (void)glsd301p_link_note_parent_lost(&l, 400000u);
+    assert(!l.ota_active);
+    glsd301p_link_note_joined(&l, 0x3333u, 410000u);
+    assert(glsd301p_link_tick(&l, false, 410000u));
 }
 
 static void test_keepalive_wraps(void)

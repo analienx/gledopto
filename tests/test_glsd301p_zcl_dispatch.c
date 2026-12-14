@@ -33,6 +33,7 @@
 
 #include "glsd301p_control.h"
 #include "glsd301p_hw_io.h"
+#include "glsd301p_link_manager.h"
 #include "glsd301p_runtime_core.h"
 #include "glsd301p_timebase.h"
 #include "glsd301p_timer_events.h"
@@ -5221,6 +5222,78 @@ static void test_ed010_full_range_wall_ramp(void)
     assert(g_ctx.stats.max_interp_gap_ms <= 100u);
 }
 
+/* Plan 5.4: a lost Stop leaves the Move parked at the clamp, still ON. */
+static void test_ed010_missing_stop_parks_at_clamp(void)
+{
+    const u8 move_up[] = {0x00u, 65u};
+    uint32_t base;
+
+    fixture_init(NULL);
+    boot_ready();
+    t_onoff = 1u;
+    g_level.current_level = 0x80u;
+    assert(dispatch_sourced(0x5555u, 1u, ZCL_CMD_LEVEL_MOVE, move_up,
+                            (u16)sizeof(move_up)) == ZCL_STA_SUCCESS);
+    pump_ms(3000u);
+    assert(g_level.current_level == DISPATCH_MAX_LEVEL);
+    assert(g_runtime.logical_output_enabled);
+    base = host_uart_accepted_count();
+    pump_ms(5000u);
+    /* No stall and no churn: parked at max, nothing more on the wire. */
+    assert(g_level.current_level == DISPATCH_MAX_LEVEL);
+    assert(g_runtime.logical_output_enabled && t_onoff == 1u);
+    assert(host_uart_accepted_count() == base);
+}
+
+/* Plan 5.4: parent loss and rejoin mid-ramp never touch Level. */
+static void test_ed010_parent_loss_mid_ramp(void)
+{
+    const u8 to_max_2s[] = {0xFEu, 20u, 0x00u};
+    glsd301p_link_t link;
+
+    fixture_init(NULL);
+    boot_ready();
+    t_onoff = 1u;
+    g_level.current_level = DISPATCH_MIN_LEVEL;
+    glsd301p_link_init(&link, true);
+    glsd301p_link_note_joined(&link, 0x1234u, glsd301p_timebase_now_ms());
+    assert(dispatch_sourced(0x5555u, 1u, ZCL_CMD_LEVEL_MOVE_TO_LEVEL,
+                            to_max_2s, (u16)sizeof(to_max_2s)) ==
+           ZCL_STA_SUCCESS);
+    pump_ms(800u);
+    assert(glsd301p_link_note_parent_lost(&link, glsd301p_timebase_now_ms()));
+    pump_ms(400u);
+    glsd301p_link_note_joined(&link, 0x5678u, glsd301p_timebase_now_ms());
+    pump_ms(900u);
+    assert(g_level.mode == GLSD301P_LEVEL_IDLE);
+    assert(g_level.current_level == 0xFEu);
+    assert(g_runtime.logical_output_enabled && t_onoff == 1u);
+    assert(g_ctx.stats.max_interp_gap_ms <= 100u);
+}
+
+/* Plan 5.4: recovery while OFF puts no frame on the wire. */
+static void test_ed010_recovery_while_off_is_silent(void)
+{
+    glsd301p_link_t link;
+    uint32_t base;
+
+    fixture_init(NULL);
+    boot_ready();
+    assert(dispatch_onoff(ZCL_CMD_ONOFF_OFF, NULL, 0u) == ZCL_STA_SUCCESS);
+    pump_ms(200u);
+    assert(!g_runtime.logical_output_enabled);
+    base = host_uart_accepted_count();
+    glsd301p_link_init(&link, true);
+    glsd301p_link_note_joined(&link, 0x1234u, glsd301p_timebase_now_ms());
+    (void)glsd301p_link_note_parent_lost(&link, glsd301p_timebase_now_ms());
+    pump_ms(5000u);
+    glsd301p_link_note_joined(&link, 0x1234u, glsd301p_timebase_now_ms());
+    pump_ms(2000u);
+    assert(!g_runtime.logical_output_enabled);
+    assert(host_uart_accepted_count() == base);
+    assert(!glsd301p_uart_transport_has_pending(&g_transport));
+}
+
 int main(int argc, char **argv)
 {
     unsigned int i;
@@ -5294,6 +5367,9 @@ int main(int argc, char **argv)
     test_ed010_native_and_assisted_steps_either_order();
     test_ed010_stop_freezes_and_late_duplicate_dropped();
     test_ed010_full_range_wall_ramp();
+    test_ed010_missing_stop_parks_at_clamp();
+    test_ed010_parent_loss_mid_ramp();
+    test_ed010_recovery_while_off_is_silent();
     printf("GLSD301P_ZCL_DISPATCH_SEQ=PASS\n");
     fflush(stdout);
     if (r9_r16_run_matrix(argv[0]) != 0) {

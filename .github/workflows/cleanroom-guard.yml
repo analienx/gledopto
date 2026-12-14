@@ -377,7 +377,7 @@ jobs:
             src/glsd301p_power_stage_policy.c src/glsd301p_output_guard.c \
             src/glsd301p_push_input.c src/glsd301p_pb4_compat.c src/glsd301p_runtime_core.c \
             src/glsd301p_uart_transport.c src/glsd301p_timebase.c src/glsd301p_uart_service.c \
-            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c tests/host/hw_stub.c \
+            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c src/glsd301p_link_manager.c tests/host/hw_stub.c \
             tests/host/alloc_observe.c \
             tests/test_glsd301p_zcl_dispatch.c -o build/host-tests/test_glsd301p_zcl_dispatch
       - name: R25/R26 mutant controls (ephemeral copies, expect kill)
@@ -439,7 +439,7 @@ jobs:
             src/glsd301p_power_stage_policy.c src/glsd301p_output_guard.c \
             src/glsd301p_push_input.c src/glsd301p_pb4_compat.c src/glsd301p_runtime_core.c \
             src/glsd301p_uart_transport.c src/glsd301p_timebase.c src/glsd301p_uart_service.c \
-            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c tests/host/hw_stub.c \
+            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c src/glsd301p_link_manager.c tests/host/hw_stub.c \
             tests/host/alloc_observe.c \
             tests/test_glsd301p_zcl_dispatch.c -o "$mut/dispatch_narrow"
           if "$mut/dispatch_narrow" r26_boundary >"$mut/narrow.log" 2>&1; then
@@ -492,7 +492,7 @@ jobs:
             src/glsd301p_power_stage_policy.c src/glsd301p_output_guard.c \
             src/glsd301p_push_input.c src/glsd301p_pb4_compat.c src/glsd301p_runtime_core.c \
             src/glsd301p_uart_transport.c src/glsd301p_timebase.c src/glsd301p_uart_service.c \
-            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c tests/host/hw_stub.c \
+            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c src/glsd301p_link_manager.c tests/host/hw_stub.c \
             tests/host/alloc_observe.c \
             tests/test_glsd301p_zcl_dispatch.c -o "$mut/dispatch_packed"
           if "$mut/dispatch_packed" r26_boundary >"$mut/packed.log" 2>&1; then
