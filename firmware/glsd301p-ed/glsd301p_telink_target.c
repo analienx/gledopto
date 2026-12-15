@@ -593,6 +593,7 @@ static void glsd_link_keepalive(bool joined, uint32_t now_ms)
         glsd301p_link_note_joined(&g_link, zb_getParentShortAddr(), now_ms);
     } else if (!busy) {
         /* Stack joined and idle but the BDB joined edge was missed. */
+        glsd301p_health_note_network(&g_health, GLSD301P_HEALTH_NET_JOINED);
         glsd_note_joined();
     }
     if (!glsd301p_link_tick(&g_link, busy, now_ms)) {
@@ -602,14 +603,12 @@ static void glsd_link_keepalive(bool joined, uint32_t now_ms)
                                  now_ms);
 }
 
-/* NLME-SYNC.confirm: the SDK treats every status but these two as a live
- * parent (zdo_nlme_sync_confirm resets its link-retry count). */
+/* NLME-SYNC.confirm. Only a poll the parent acknowledged counts: other
+ * statuses (e.g. 0xC1, parent not in the neighbour table) send nothing. */
 static void glsd_sync_cnf_cb(nlme_sync_cnf_t *cnf)
 {
     glsd301p_link_note_poll_confirm(
-        &g_link,
-        cnf->status != MAC_STA_NO_ACK &&
-            cnf->status != MAC_STA_CHANNEL_ACCESS_FAILURE,
+        &g_link, cnf->status == MAC_SUCCESS || cnf->status == MAC_STA_NO_DATA,
         glsd301p_timebase_now_ms());
 }
 

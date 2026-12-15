@@ -21,9 +21,10 @@ extern "C" {
  * one explicit poll (zb_endDeviceSyncReq) right after every join and every
  * 60 s and reports the NLME-SYNC.confirm. A refused request, a failed
  * confirm or no confirm within 10 s retries after 5 s, 15 s, then every
- * 60 s; the SDK counts the same failures toward its own parent-loss
- * rejoin. Polls are suspended while commissioning, recovery or an OTA
- * transfer runs.
+ * 60 s. Independently, the SDK counts a MAC NO_ACK (like a failed unicast
+ * to the parent) toward its own parent-loss rejoin after 5 in a row; an
+ * acknowledged poll resets that count. Polls are suspended while
+ * commissioning, recovery or an OTA transfer runs.
  *
  * Adaptive parent: two losses of the same parent, or three losses of any
  * parent, inside 10 minutes ask the next rejoin to skip the SDK's

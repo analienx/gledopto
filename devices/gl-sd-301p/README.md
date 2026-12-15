@@ -70,9 +70,10 @@ Changes against ED-009:
   every 60 s. The pinned `libzb_ed.a` refuses any poll rate on an RX-on device
   (`zdo_set_pollRate` returns `ZDO_NOT_SUPPORTED`), so `zb_setPollRate` is
   banned by the build. A refused poll, a missing parent ACK or no confirm
-  within 10 s retries after 5, 15 and 60 s. The SDK counts missed ACKs
-  toward its own parent-loss rejoin (5 in a row), the same path failed
-  unicasts already take. Suspended during rejoin and OTA. No MQTT traffic.
+  within 10 s retries after 5, 15 and 60 s. Independently, the SDK counts a
+  poll's MAC NO_ACK, like a failed unicast to the parent, toward its own
+  parent-loss rejoin after 5 in a row; an acknowledged poll resets the count.
+  Suspended during rejoin and OTA. No MQTT traffic.
 - Adaptive rejoin parent: after 2 losses of the same parent or 3 of any parent
   within 10 minutes, the next rejoin does not prefer the previous parent. Built
   in only because the pinned `libzb_ed.a` (`nwk_join.o`) reads
