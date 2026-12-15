@@ -66,21 +66,31 @@ Basic 0xFF12       v1 64-byte read-only link/dimming snapshot; read it alone
 
 Changes against ED-009:
 
-- Keepalive: the SDK poll rate is checked after every join and every 60 s;
-  any rate above 60 s (or 0) is set to 60 s, a faster rate is kept. Retries
-  after 5, 15 and 60 s. Suspended during rejoin and OTA. No MQTT traffic.
+- Keepalive: one MAC data poll (`zb_endDeviceSyncReq`) after every join and
+  every 60 s. The pinned `libzb_ed.a` refuses any poll rate on an RX-on device
+  (`zdo_set_pollRate` returns `ZDO_NOT_SUPPORTED`), so `zb_setPollRate` is
+  banned by the build. A refused poll, a missing parent ACK or no confirm
+  within 10 s retries after 5, 15 and 60 s. The SDK counts missed ACKs
+  toward its own parent-loss rejoin (5 in a row), the same path failed
+  unicasts already take. Suspended during rejoin and OTA. No MQTT traffic.
 - Adaptive rejoin parent: after 2 losses of the same parent or 3 of any parent
   within 10 minutes, the next rejoin does not prefer the previous parent. Built
   in only because the pinned `libzb_ed.a` (`nwk_join.o`) reads
   `PRE_PARENT_FIRST_WHEN_REJOIN`; the build log records `ADAPTIVE_PARENT`.
+  It does not avoid that parent: the SDK then takes the strongest candidate,
+  which may be the same router. Repeated failures inside one outage count
+  as one loss.
 - Dimming: 40 ms interpolation, fractional Move rates, replace and Stop
   advance to "now" first, Stop reports the frozen level, exact duplicates of
   the last 8 Level commands within 350 ms are dropped (Stop and direction
   changes never).
 - Reporting: the SDK table is restored through pinned patch P8, which rejects
-  failed reads, counts above 8, duplicates, unknown or non-reportable
-  attributes; a bad table starts clean. Defaults (OnOff 0/600 s, Level
-  1/600 s/1) are written only for missing entries; serviced once a second.
+  failed reads, counts above 8, a profile other than Home Automation, bad
+  intervals, duplicates, unknown or non-reportable attributes; a bad table
+  starts clean. Defaults (OnOff 0/600 s, Level 1/600 s/1) fill only missing
+  entries and live in RAM; only a coordinator's Configure Reporting is saved.
+  Serviced once a second; after every (re)join the current state is
+  reported again, since reports fired while unjoined are lost.
 
 Bench phases for it: `link`, `link-soak`, `reporting`, `dimming` and
 `comparison` in `tools/glsd301p_bench.py`. Installing it needs a separate
@@ -91,7 +101,9 @@ commit builds different bytes and needs its own CI artifact.
 Upgrade index: as for ED-009, one entry with min/max fileVersion = the
 installed ED-009 `0x7F0A0001` and no hardwareVersion keys (the Telink query
 carries none). `glsd301p_final_preflight.py` models only the stock-to-custom
-conversion and does not apply to this upgrade.
+conversion and does not apply to this upgrade; plan it with
+`glsd301p_release_plan.py --upgrade-from-ed009` (no preflight, the ED-009
+rollback below is required).
 
 Rollback: the ED-009 OTA above (SHA-256 `d93ed2f8…3e3fd9`; the CI artifact has
 expired, a private copy was re-hashed on 2026-12-14 and matches). ED-009 →
