@@ -225,19 +225,27 @@ grep -q 'glsd301p_zcl_level_command_from(&g_zcl_ctx, &src' "$TARGET/glsd301p_tel
   echo 'ERROR: Level callback is not delegated (with source identity) to shared command policy' >&2; exit 1;
 }
 # ED-010 link/reporting wiring: 0xFF12 is a read-only RAM attribute; the
-# keepalive only verifies/sets the poll rate from the owned 1 s tick; the
+# keepalive sends explicit NLME-SYNC polls from the owned 1 s tick (the
+# pinned SDK refuses zb_setPollRate on an RX-on build, so it must never
+# come back); the
 # report engine is serviced from that tick only (never per Level tick);
 # reporting restores through SDK patch P8 after zcl_register.
 grep -q 'GLSD301P_LINK_DIAG_ATTR_ID, ZCL_DATA_TYPE_OCTET_STR, ACCESS_CONTROL_READ, g_basic_link' "$TARGET/glsd301p_telink_target.c" || {
   echo 'ERROR: Basic:0xFF12 must be a read-only octet string' >&2; exit 1;
 }
-[[ "$(grep -c 'zb_setPollRate(' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
-  echo 'ERROR: target must contain exactly one poll-rate set site (keepalive)' >&2; exit 1;
+[[ "$(grep -c 'zb_endDeviceSyncReq(' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
+  echo 'ERROR: target must contain exactly one keepalive poll site' >&2; exit 1;
+}
+if grep -rq 'zb_setPollRate\|zb_getPollRate' "$TARGET" "$CORE"; then
+  echo 'ERROR: zb_setPollRate always fails on an RX-on End Device (ZDO_NOT_SUPPORTED)' >&2; exit 1
+fi
+grep -q 'glsd_sync_cnf_cb,' "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: keepalive NLME-SYNC confirm handler is not registered' >&2; exit 1;
 }
 [[ "$(grep -c 'report_handler()' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
   echo 'ERROR: report engine must be serviced from exactly one site' >&2; exit 1;
 }
-if grep -q 'report_handler\|zb_setPollRate' "$CORE/glsd301p_control.c" "$CORE/glsd301p_timer_events.c"; then
+if grep -q 'report_handler\|zb_endDeviceSyncReq' "$CORE/glsd301p_control.c" "$CORE/glsd301p_timer_events.c"; then
   echo 'ERROR: reporting/poll control reached the Level/IO path' >&2; exit 1
 fi
 awk '/zcl_register\(GLSD301P_ENDPOINT/{r=NR} /glsd_reporting_init\(\);/{if (r && NR>r) ok=1} END{exit !ok}' "$TARGET/glsd301p_telink_target.c" || {
@@ -286,7 +294,7 @@ grep -q 'TRANSPORT_NETWORK_KEY_WAIT_TIME = GLSD301P_NETWORK_KEY_WAIT_MS;' "$TARG
 }
 
 # M5: RAM-only v2 health snapshot on Basic:0xFF10, read-only, refreshed by
-# the owned 1 s event; development identity GLSD-ED-008 / 0x7F090001.
+# the owned 1 s event.
 grep -q 'GLSD301P_HEALTH_ATTR_ID, ZCL_DATA_TYPE_OCTET_STR, ACCESS_CONTROL_READ, g_basic_health' \
   "$TARGET/glsd301p_telink_target.c" || {
   echo 'ERROR: Basic:0xFF10 health attribute entry missing or not read-only' >&2; exit 1;
@@ -553,9 +561,11 @@ fi
 zclcmd_obj="$DIR/obj/app/glsd301p_zcl_commands.o"
 rejoin_obj="$DIR/obj/app/glsd301p_rejoin.o"
 adapter_obj="$DIR/obj/app/glsd301p_bdb_adapter.o"
-"$TC32_NM" -u "$app_obj" | grep -E ' U glsd301p_zcl_(onoff|level)_command$' >/dev/null || {
-  echo 'ERROR: target is not wired through shared ZCL command policy' >&2; exit 1;
-}
+for sym in glsd301p_zcl_onoff_command glsd301p_zcl_level_command_from; do
+  "$TC32_NM" -u "$app_obj" | grep -E " U $sym\$" >/dev/null || {
+    echo "ERROR: target is not wired through shared ZCL command policy ($sym)" >&2; exit 1;
+  }
+done
 "$TC32_NM" -u "$app_obj" | grep -E ' U glsd301p_bdb_handle_event$' >/dev/null || {
   echo 'ERROR: target is not wired through the shared BDB adapter' >&2; exit 1;
 }
@@ -675,7 +685,9 @@ for sym in \
   glsd301p_zcl_onoff_command \
   glsd301p_zcl_level_command_from \
   glsd301p_link_tick \
-  glsd301p_link_note_poll_rate \
+  glsd301p_link_note_poll_sent \
+  glsd301p_link_note_poll_confirm \
+  zb_endDeviceSyncReq \
   glsd301p_link_diag_encode \
   glsd301p_reporting_table_valid \
   glsd301p_report_restore_accept \
@@ -691,6 +703,9 @@ for sym in \
     exit 1
   }
 done
+if "$TC32_NM" "$elf" | grep -Eq ' [Tt] zb_setPollRate$'; then
+  echo 'ERROR: zb_setPollRate linked; it always fails on an RX-on End Device' >&2; exit 1
+fi
 echo 'REACHABLE_TARGET_RUNTIME_CHAIN=PASS'
 
 if grep -q 'libzb_router' "$map"; then
@@ -751,7 +766,7 @@ PY
   echo HEALTH_SNAPSHOT=RAM_V2_48B_BASIC_0xFF10_READONLY_1S_OWNED
   echo SUPPLY_SNAPSHOT=RAM_V1_10B_BASIC_0xFF11_READONLY_BOOT_AND_SAVE_SAMPLES
   echo LINK_SNAPSHOT=RAM_V1_64B_BASIC_0xFF12_READONLY_1S_OWNED
-  echo KEEPALIVE=POLL_RATE_MAX_60000MS_VERIFY_60S_RETRY_5_15_60S_KEEP_FASTER_SUSPEND_REJOIN_OTA
+  echo KEEPALIVE=NLME_SYNC_POLL_60S_CONFIRM_10S_RETRY_5_15_60S_SUSPEND_REJOIN_OTA_NO_POLL_RATE
   echo "ADAPTIVE_PARENT=$adaptive_parent"
   echo REPORTING=SDK_TABLE_8_P8_VALIDATED_RESTORE_DEFAULTS_MISSING_ONLY_ONOFF_0_600_LEVEL_1_600_1_SERVICE_1S
   echo LEVEL_TICK=40MS_ADVANCE_TO_NOW_DEDUP_8_350MS

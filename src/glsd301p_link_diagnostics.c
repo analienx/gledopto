@@ -83,13 +83,14 @@ void glsd301p_link_diag_encode(const glsd301p_link_t *link,
         }
         glsd301p_diag_put_u16(out + 4u, link->previous_parent_short);
         glsd301p_diag_put_u16(out + 6u, link->last_lost_parent);
-        glsd301p_diag_put_u32(out + 12u, link->poll_rate_ms);
+        glsd301p_diag_put_u32(out + 12u,
+                              glsd301p_link_ack_age_ms(link, now_ms));
         glsd301p_diag_put_u32(out + 20u, link->last_recovery_ms);
         glsd301p_diag_put_u32(out + 24u, link->max_recovery_ms);
         glsd301p_diag_put_u32(out + 28u, link->loss_episodes);
         glsd301p_diag_put_u32(out + 32u, link->parent_changes);
         glsd301p_diag_put_u32(out + 36u, link->same_parent_rejoins);
-        glsd301p_diag_put_u16(out + 40u, link->poll_set_failures);
+        glsd301p_diag_put_u16(out + 40u, link->poll_failures);
     }
 
     if (stats != NULL) {

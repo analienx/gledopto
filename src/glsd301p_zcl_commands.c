@@ -91,13 +91,19 @@ static bool glsd301p_zcl_level_is_dup(glsd301p_level_stats_t *stats,
     uint8_t i;
 
     for (i = 0u; i < GLSD301P_LEVEL_DEDUP_SLOTS; i++) {
-        const glsd301p_level_cmd_key_t *slot = &stats->dedup[i];
-        if (slot->used && slot->src_addr == key->src_addr &&
-            slot->src_ep == key->src_ep && slot->cmd_id == key->cmd_id &&
-            slot->tsn == key->tsn &&
-            memcmp(slot->payload, key->payload, sizeof(key->payload)) == 0 &&
-            glsd301p_timebase_age_ms(slot->at_ms, now_ms) <=
-                GLSD301P_LEVEL_DEDUP_MS) {
+        glsd301p_level_cmd_key_t *slot = &stats->dedup[i];
+        if (!slot->used) {
+            continue;
+        }
+        /* Expire now: an idle slot would match again after the ms wrap. */
+        if (glsd301p_timebase_age_ms(slot->at_ms, now_ms) >
+            GLSD301P_LEVEL_DEDUP_MS) {
+            slot->used = 0u;
+            continue;
+        }
+        if (slot->src_addr == key->src_addr && slot->src_ep == key->src_ep &&
+            slot->cmd_id == key->cmd_id && slot->tsn == key->tsn &&
+            memcmp(slot->payload, key->payload, sizeof(key->payload)) == 0) {
             return true;
         }
     }

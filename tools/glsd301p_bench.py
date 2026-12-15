@@ -467,6 +467,7 @@ def supply_case(conn, journal, phase, case):
 
 LINK_ATTR = 0xff12
 LINK_SOAK_INTERVAL_S = 300
+KEEPALIVE_MAX_ACK_AGE_MS = 130000  # 60 s cadence, one missed poll, 10 s confirm
 REPORT_WINDOW_S = 601          # firmware default max interval 600 s + 1 s
 MAX_CMD_TO_OUTPUT_MS = 80      # plan 5.5: first output after accepted command
 MAX_INTERP_GAP_MS = 100        # plan 5.5: longest active interpolation gap
@@ -494,8 +495,9 @@ def link_case(conn, journal, phase, case, **details):
             flags = link["flags"]
             if not (flags["joined"] and flags["rx_on_idle"] and flags["parent_valid"]):
                 result.update(status="FAIL", reason="not joined with RX-on-idle and a valid parent")
-            elif not 0 < link["poll_rate_ms"] <= 60000:
-                result.update(status="FAIL", reason="effective poll rate outside 1..60000 ms")
+            elif not (flags["keepalive_verified"] and link["keepalive_ack_age_ms"] is not None
+                      and link["keepalive_ack_age_ms"] <= KEEPALIVE_MAX_ACK_AGE_MS):
+                result.update(status="FAIL", reason="no parent-acknowledged keepalive poll in the last 130 s")
             elif link["report_restore_failures"]:
                 result.update(status="FAIL", reason="reporting table restore failed since boot")
         except (KeyError, TypeError, ValueError) as exc:
@@ -520,7 +522,8 @@ def link_summary(results):
             "read_success_rate": round(len(links) / len(results), 3) if results else 0.0,
             "latency_s_p50": percentile(elapsed, .5), "latency_s_p95": percentile(elapsed, .95),
             "parent_changes": delta("parent_changes"), "loss_episodes": delta("loss_episodes"),
-            "same_parent_rejoins": delta("same_parent_rejoins"), "resets": resets,
+            "same_parent_rejoins": delta("same_parent_rejoins"),
+            "keepalive_failures": delta("keepalive_failures"), "resets": resets,
             "max_recovery_ms": links[-1]["max_recovery_ms"] if links else None}
 
 
@@ -531,7 +534,9 @@ def link_soak(conn, journal, minutes):
         time.sleep(LINK_SOAK_INTERVAL_S)
         results.append(link_case(conn, journal, "link-soak", f"sample-{n}"))
     summary = link_summary(results)
-    reason = ("no valid link snapshot" if summary["read_success_rate"] == 0 else
+    valid = sum(r.get("status") == "PASS" for r in results)
+    reason = ("fewer than two valid link snapshots" if valid < 2 else
+              f"{len(results) - valid} of {len(results)} link reads failed" if valid < len(results) else
               "device reset during soak" if summary["resets"] else
               "parent loss during soak" if summary["loss_episodes"] else "")
     journal.put("link-soak", "summary", "FAIL" if reason else "PASS", summary=summary,
@@ -834,8 +839,8 @@ def main():
             if args.stage == "before":
                 j.put(args.phase, "window", now["status"], stage="before", link=now.get("link"))
             else:
-                before = next((e for e in reversed(load_events(j.directory)) if e.get("case") == "window"
-                               and e.get("stage") == "before" and e.get("status") == "PASS"), None)
+                before = next((e for e in reversed(load_events(j.directory)) if e.get("phase") == "dimming"
+                               and e.get("case") == "window" and e.get("stage") == "before" and e.get("status") == "PASS"), None)
                 if before is None or now.get("status") != "PASS":
                     j.put(args.phase, "window", "UNVERIFIED", stage="after", reason="no passing before/after link snapshots")
                 else:

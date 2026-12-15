@@ -89,6 +89,7 @@ void glsd301p_link_note_joined(glsd301p_link_t *link, uint16_t parent,
     /* Recovery finished: the next one starts with the SDK default again. */
     link->adaptive_rejoin = false;
     link->keepalive_verified = false;
+    link->poll_in_flight = false;
     link->retry_step = 0u;
     link->keepalive_due_ms = now_ms;
 }
@@ -108,6 +109,7 @@ bool glsd301p_link_note_parent_lost(glsd301p_link_t *link, uint32_t now_ms)
 
     link->joined = false;
     link->keepalive_verified = false;
+    link->poll_in_flight = false;
     /* No transfer survives without a parent; never let a missed OTA
      * callback hold keepalive off. */
     link->ota_active = false;
@@ -153,6 +155,7 @@ void glsd301p_link_note_unjoined(glsd301p_link_t *link)
     }
     link->joined = false;
     link->keepalive_verified = false;
+    link->poll_in_flight = false;
     link->ota_active = false;
 }
 
@@ -168,6 +171,20 @@ bool glsd301p_link_prefer_previous_parent(const glsd301p_link_t *link)
     return link == NULL || !link->adaptive_rejoin;
 }
 
+static void glsd301p_link_poll_failed(glsd301p_link_t *link, uint32_t now_ms)
+{
+    uint8_t last = (uint8_t)(sizeof(g_link_retry_ms) /
+                             sizeof(g_link_retry_ms[0]) - 1u);
+
+    link->poll_in_flight = false;
+    link->poll_failures = glsd301p_link_sat_inc_u16(link->poll_failures);
+    link->keepalive_verified = false;
+    link->keepalive_due_ms = now_ms + g_link_retry_ms[link->retry_step];
+    if (link->retry_step < last) {
+        link->retry_step++;
+    }
+}
+
 bool glsd301p_link_tick(glsd301p_link_t *link, bool busy, uint32_t now_ms)
 {
     if (link == NULL) {
@@ -178,48 +195,55 @@ bool glsd301p_link_tick(glsd301p_link_t *link, bool busy, uint32_t now_ms)
             GLSD301P_LINK_STABLE_CLEAR_MS) {
         link->loss_count = 0u;
     }
-    if (!link->joined || busy || link->ota_active) {
+    /* The SDK drops the confirm while it rejoins: never wait forever. */
+    if (link->poll_in_flight &&
+        glsd301p_timebase_age_ms(link->poll_sent_ms, now_ms) >=
+            GLSD301P_LINK_CONFIRM_TIMEOUT_MS) {
+        glsd301p_link_poll_failed(link, now_ms);
+    }
+    if (!link->joined || busy || link->ota_active || link->poll_in_flight) {
         return false;
     }
     return glsd301p_link_reached(link->keepalive_due_ms, now_ms);
 }
 
-uint32_t glsd301p_link_note_poll_rate(glsd301p_link_t *link,
-                                      uint32_t current_ms, uint32_t now_ms)
+void glsd301p_link_note_poll_sent(glsd301p_link_t *link, bool accepted,
+                                  uint32_t now_ms)
 {
     if (link == NULL) {
-        return 0u;
+        return;
     }
-    link->poll_rate_ms = current_ms;
-    if (current_ms != 0u && current_ms <= GLSD301P_LINK_KEEPALIVE_MAX_MS) {
-        link->keepalive_verified = true;
-        link->retry_step = 0u;
-        link->keepalive_due_ms = now_ms + GLSD301P_LINK_VERIFY_MS;
-        return 0u;
+    if (!accepted) {
+        glsd301p_link_poll_failed(link, now_ms);
+        return;
     }
-    return GLSD301P_LINK_KEEPALIVE_MAX_MS;
+    link->poll_in_flight = true;
+    link->poll_sent_ms = now_ms;
+    link->keepalive_due_ms = now_ms + GLSD301P_LINK_KEEPALIVE_MAX_MS;
 }
 
-void glsd301p_link_note_poll_set(glsd301p_link_t *link, uint32_t rate_ms,
-                                 bool ok, uint32_t now_ms)
+void glsd301p_link_note_poll_confirm(glsd301p_link_t *link, bool parent_acked,
+                                     uint32_t now_ms)
 {
-    uint8_t last = (uint8_t)(sizeof(g_link_retry_ms) /
-                             sizeof(g_link_retry_ms[0]) - 1u);
+    if (link == NULL || !link->poll_in_flight) {
+        return;
+    }
+    if (!parent_acked) {
+        glsd301p_link_poll_failed(link, now_ms);
+        return;
+    }
+    link->poll_in_flight = false;
+    link->poll_acked = true;
+    link->last_ack_ms = now_ms;
+    link->keepalive_verified = true;
+    link->retry_step = 0u;
+}
 
-    if (link == NULL) {
-        return;
+uint32_t glsd301p_link_ack_age_ms(const glsd301p_link_t *link,
+                                  uint32_t now_ms)
+{
+    if (link == NULL || !link->poll_acked) {
+        return 0xFFFFFFFFu;
     }
-    if (ok) {
-        link->poll_rate_ms = rate_ms;
-        link->keepalive_verified = true;
-        link->retry_step = 0u;
-        link->keepalive_due_ms = now_ms + GLSD301P_LINK_VERIFY_MS;
-        return;
-    }
-    link->poll_set_failures = glsd301p_link_sat_inc_u16(link->poll_set_failures);
-    link->keepalive_verified = false;
-    link->keepalive_due_ms = now_ms + g_link_retry_ms[link->retry_step];
-    if (link->retry_step < last) {
-        link->retry_step++;
-    }
+    return glsd301p_timebase_age_ms(link->last_ack_ms, now_ms);
 }

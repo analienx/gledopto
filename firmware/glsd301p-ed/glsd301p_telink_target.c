@@ -371,7 +371,7 @@ static void glsd_arm_reboot(u8 delay_s);
 static void glsd_ota_event(u8 evt, u8 status)
 {
     if (evt == OTA_EVT_START) {
-        /* Keepalive leaves the poll rate alone while a transfer runs. */
+        /* No keepalive poll while a transfer runs. */
         glsd301p_link_note_ota(&g_link, true);
         return;
     }
@@ -540,10 +540,28 @@ static const glsd301p_stack_nv_ops_t g_stack_nv_ops = {
     glsd_stack_nv_module_blank,
 };
 
+/*
+ * Report the current OnOff/Level once after every (re)join: reports the SDK
+ * timers fired while the device had no parent were dropped but still
+ * updated prevData, which would hide those changes until maxInterval.
+ */
+static void glsd_reporting_resync(void)
+{
+    u8 i;
+
+    for (i = 0u; i < ZCL_REPORTING_TABLE_NUM; i++) {
+        if (reportingTab.reportCfgInfo[i].used) {
+            memset(reportingTab.reportCfgInfo[i].prevData, 0xFF,
+                   REPORTABLE_CHANGE_MAX_ANALOG_SIZE);
+        }
+    }
+}
+
 static void glsd_note_joined(void)
 {
     /* Idempotent: the SDK only arms its query timer when none exists. */
     ota_queryStart(GLSD301P_OTA_QUERY_INTERVAL_S);
+    glsd_reporting_resync();
     glsd301p_link_note_joined(&g_link, zb_getParentShortAddr(),
                               glsd301p_timebase_now_ms());
 #if GLSD301P_ADAPTIVE_PARENT
@@ -554,33 +572,45 @@ static void glsd_note_joined(void)
 
 /*
  * Keepalive: an rx-on-idle child still polls its parent so the parent keeps
- * its child entry. Verify the stack's poll rate after every join and every
- * 60 s; only a missing or slower rate is replaced by 60 s (a faster valid
- * SDK rate is kept). Never while a rejoin, steering or OTA runs.
+ * its child entry. The pinned libzb_ed.a refuses any poll rate on an
+ * rx-on build (zdo_set_pollRate returns ZDO_NOT_SUPPORTED), so send one
+ * explicit MAC data poll (NLME-SYNC) after every join and every 60 s. The
+ * SDK feeds a missing ACK into its own parent-loss rejoin, which the
+ * BDB callbacks below already handle. Never while a rejoin, steering or
+ * OTA runs.
  */
 static void glsd_link_keepalive(bool joined, uint32_t now_ms)
 {
-    uint32_t rate;
     bool busy;
 
     if (!joined) {
         glsd301p_link_note_unjoined(&g_link);
         return;
     }
-    /* Parent change without a reported loss (joined edges come from BDB). */
-    if (g_link.joined) {
-        glsd301p_link_note_joined(&g_link, zb_getParentShortAddr(), now_ms);
-    }
     busy = glsd301p_rejoin_state(&g_rejoin) != GLSD301P_REJOIN_IDLE;
+    if (g_link.joined) {
+        /* Parent change without a reported loss. */
+        glsd301p_link_note_joined(&g_link, zb_getParentShortAddr(), now_ms);
+    } else if (!busy) {
+        /* Stack joined and idle but the BDB joined edge was missed. */
+        glsd_note_joined();
+    }
     if (!glsd301p_link_tick(&g_link, busy, now_ms)) {
         return;
     }
-    rate = glsd301p_link_note_poll_rate(&g_link, zb_getPollRate(), now_ms);
-    if (rate != 0u) {
-        glsd301p_link_note_poll_set(&g_link, rate,
-                                    zb_setPollRate(rate) == ZDO_SUCCESS,
-                                    now_ms);
-    }
+    glsd301p_link_note_poll_sent(&g_link, zb_endDeviceSyncReq() == ZDO_SUCCESS,
+                                 now_ms);
+}
+
+/* NLME-SYNC.confirm: the SDK treats every status but these two as a live
+ * parent (zdo_nlme_sync_confirm resets its link-retry count). */
+static void glsd_sync_cnf_cb(nlme_sync_cnf_t *cnf)
+{
+    glsd301p_link_note_poll_confirm(
+        &g_link,
+        cnf->status != MAC_STA_NO_ACK &&
+            cnf->status != MAC_STA_CHANNEL_ACCESS_FAILURE,
+        glsd301p_timebase_now_ms());
 }
 
 /*
@@ -608,15 +638,27 @@ u8 glsd301p_report_restore_accept(u8 readStatus)
             const reportCfgInfo_t *e = &reportingTab.reportCfgInfo[i];
             entries[i].used = e->used;
             entries[i].endpoint = e->endPoint;
+            entries[i].profile = e->profileID;
             entries[i].cluster = e->clusterID;
             entries[i].attr = e->attrID;
             entries[i].data_type = e->dataType;
             entries[i].min_s = e->minInterval;
             entries[i].max_s = e->maxInterval;
+            entries[i].min_dft_s = e->minIntDft;
+            entries[i].max_dft_s = e->maxIntDft;
         }
         if (glsd301p_reporting_table_valid(reportingTab.reportNum, entries,
                                            ZCL_REPORTING_TABLE_NUM,
                                            glsd_report_attr_ok)) {
+            /* The SDK re-arms prevData only below reportNum, which misses
+             * a used slot behind a gap; restart the saved countdowns as
+             * the SDK does after a report. */
+            for (i = 0u; i < ZCL_REPORTING_TABLE_NUM; i++) {
+                reportCfgInfo_t *e = &reportingTab.reportCfgInfo[i];
+                memset(e->prevData, 0xFF, REPORTABLE_CHANGE_MAX_ANALOG_SIZE);
+                e->minIntCnt = e->minInterval ? e->minInterval : 0xFFFFu;
+                e->maxIntCnt = e->maxInterval ? e->maxInterval : 0xFFFFu;
+            }
             return 1u;
         }
     } else if (readStatus == NV_ITEM_NOT_FOUND) {
@@ -630,8 +672,9 @@ u8 glsd301p_report_restore_accept(u8 readStatus)
 
 /*
  * Restore (P8-validated) and fill only missing default entries: a
- * coordinator's Configure Reporting always wins. An entry is written to NV
- * only when it is missing, so a healthy table causes no flash write.
+ * coordinator's Configure Reporting always wins. Defaults live in RAM only
+ * (bdb_defaultReportingCfg never saves); only a coordinator's Configure
+ * Reporting writes the table to NV.
  */
 static void glsd_reporting_init(void)
 {
@@ -1102,6 +1145,7 @@ static const zdo_appIndCb_t g_zdo_callbacks = {
     glsd_leave_cnf_cb,
     NULL,
     NULL,
+    glsd_sync_cnf_cb,
     NULL,
     NULL,
     NULL,

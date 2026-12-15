@@ -213,13 +213,13 @@ class BenchTests(unittest.TestCase):
     @staticmethod
     def _link(uptime=10000, losses=0, changes=0, level=None):
         return {"uptime_ms": uptime, "loss_episodes": losses, "parent_changes": changes,
-                "same_parent_rejoins": 0, "max_recovery_ms": 0,
+                "same_parent_rejoins": 0, "max_recovery_ms": 0, "keepalive_failures": 0,
                 "level": {"move": 0, "step": 0, "move_to_level": 0, "stop": 0, "dup_suppressed": 0,
                           "max_interp_gap_ms": 40, "max_cmd_to_output_ms": 20, **(level or {})}}
 
     def test_link_case_reads_ff12_alone_and_gates_state(self):
-        raw = bytearray(64); raw[0] = 1; raw[1] = 0x83  # joined, RX-on-idle, parent valid
-        raw[12:16] = (60000).to_bytes(4, "little")
+        raw = bytearray(64); raw[0] = 1; raw[1] = 0x87  # joined, RX-on-idle, keepalive, parent valid
+        raw[12:16] = (1500).to_bytes(4, "little")  # last acknowledged keepalive poll
         c = FakeConnection(lambda *a: None)
         with tempfile.TemporaryDirectory() as tmp:
             j = bench.Journal(Path(tmp))
@@ -229,9 +229,17 @@ class BenchTests(unittest.TestCase):
             raw[1] = 0x81  # RX-on-idle lost
             with mock.patch.object(c, "read", return_value={"status": "PASS", "response": {"65298": list(raw)}}):
                 self.assertEqual(bench.link_case(c, j, "link", "link")["status"], "FAIL")
-            raw[1] = 0x83; raw[12:16] = (0).to_bytes(4, "little")
+            raw[1] = 0x83  # keepalive not verified
             with mock.patch.object(c, "read", return_value={"status": "PASS", "response": {"65298": list(raw)}}):
                 self.assertEqual(bench.link_case(c, j, "link", "link")["status"], "FAIL")
+            raw[1] = 0x87
+            for age in (130001, 0xFFFFFFFF):  # stale, or never acknowledged since boot
+                raw[12:16] = age.to_bytes(4, "little")
+                with mock.patch.object(c, "read", return_value={"status": "PASS", "response": {"65298": list(raw)}}):
+                    self.assertEqual(bench.link_case(c, j, "link", "link")["status"], "FAIL")
+            raw[12:16] = (130000).to_bytes(4, "little")
+            with mock.patch.object(c, "read", return_value={"status": "PASS", "response": {"65298": list(raw)}}):
+                self.assertEqual(bench.link_case(c, j, "link", "link")["status"], "PASS")
             with mock.patch.object(c, "read", return_value={"status": "PASS", "response": {"65298": list(raw[:63])}}):
                 self.assertEqual(bench.link_case(c, j, "link", "link")["status"], "FAIL")
 
@@ -246,6 +254,19 @@ class BenchTests(unittest.TestCase):
         s = bench.link_summary([rs[2], rs[0]])
         self.assertEqual((s["resets"], s["loss_episodes"]), (1, None))
         self.assertEqual(bench.link_summary([])["read_success_rate"], 0.0)
+
+    def test_link_soak_requires_every_read(self):
+        ok = {"status": "PASS", "link": self._link(1000)}
+        later = {"status": "PASS", "link": self._link(2000)}
+        bad = {"status": "FAIL"}
+        # One failed read in 25 used to pass; a single valid read measures no delta.
+        for samples, passed in (([ok, later], True), ([ok, bad, later], False), ([bad, ok], False)):
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(bench, "link_case", side_effect=samples), \
+                    mock.patch.object(bench.time, "sleep"):
+                j = bench.Journal(Path(tmp))
+                minutes = (len(samples) - 1) * bench.LINK_SOAK_INTERVAL_S // 60
+                self.assertEqual(bench.link_soak(FakeConnection(lambda *a: None), j, minutes), passed, samples)
 
     def test_dimming_verdict_thresholds(self):
         b, a = self._link(1000), self._link(5000, level={"step": 4, "stop": 1})

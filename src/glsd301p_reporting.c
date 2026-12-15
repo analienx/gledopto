@@ -7,6 +7,13 @@
 #define GLSD301P_CLUSTER_LEVEL 0x0008u
 #define GLSD301P_ATTR_ON_OFF 0x0000u
 #define GLSD301P_ATTR_CURRENT_LEVEL 0x0000u
+#define GLSD301P_HA_PROFILE 0x0104u
+
+/* maxInterval 0xFFFF means "not maintained"; min above max is corrupt. */
+static bool glsd301p_report_intervals_ok(uint16_t min_s, uint16_t max_s)
+{
+    return max_s == 0u || max_s == 0xFFFFu || min_s <= max_s;
+}
 
 const glsd301p_report_default_t
     glsd301p_report_defaults[GLSD301P_REPORT_DEFAULTS] = {
@@ -36,8 +43,10 @@ bool glsd301p_reporting_table_valid(uint8_t report_num,
             return false;
         }
         used++;
-        /* maxInterval 0xFFFF means "not maintained"; min above max is corrupt. */
-        if (e->max_s != 0u && e->max_s != 0xFFFFu && e->min_s > e->max_s) {
+        /* Outgoing reports carry this profile id verbatim. */
+        if (e->profile != GLSD301P_HA_PROFILE ||
+            !glsd301p_report_intervals_ok(e->min_s, e->max_s) ||
+            !glsd301p_report_intervals_ok(e->min_dft_s, e->max_dft_s)) {
             return false;
         }
         if (!attr_ok(e->endpoint, e->cluster, e->attr, e->data_type)) {

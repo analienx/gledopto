@@ -30,8 +30,11 @@ static void put(glsd301p_report_entry_t *e, uint16_t cluster, uint8_t type,
     e->cluster = cluster;
     e->attr = 0u;
     e->data_type = type;
+    e->profile = 0x0104u;
     e->min_s = min_s;
     e->max_s = max_s;
+    e->min_dft_s = min_s;
+    e->max_dft_s = max_s;
 }
 
 int main(void)
@@ -73,6 +76,22 @@ int main(void)
     t[1].max_s = 10u;
     assert(!glsd301p_reporting_table_valid(2u, t, CAP, attr_ok));
     t[1].max_s = 600u;
+    /* Foreign profile: reports would carry it verbatim. */
+    t[1].profile = 0xC05Eu;
+    assert(!glsd301p_reporting_table_valid(2u, t, CAP, attr_ok));
+    t[1].profile = 0x0104u;
+    /* Corrupt default intervals (used by "back to default"). */
+    t[1].min_dft_s = 900u;
+    t[1].max_dft_s = 600u;
+    assert(!glsd301p_reporting_table_valid(2u, t, CAP, attr_ok));
+    t[1].min_dft_s = 1u;
+    /* A gap left by a removed entry is a valid table. */
+    t[5] = t[1];
+    t[1].used = 0u;
+    assert(glsd301p_reporting_table_valid(2u, t, CAP, attr_ok));
+    t[1] = t[5];
+    memset(&t[5], 0, sizeof(t[5]));
+    assert(glsd301p_reporting_table_valid(2u, t, CAP, attr_ok));
     /* Duplicate (endpoint, cluster, attribute). */
     put(&t[2], 0x0006u, 0x10u, 0u, 600u);
     assert(!glsd301p_reporting_table_valid(3u, t, CAP, attr_ok));

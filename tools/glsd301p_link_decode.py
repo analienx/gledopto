@@ -10,14 +10,16 @@ Layout (offset, type, meaning) -- src/glsd301p_link_diagnostics.h:
     4  u16  previous parent
     6  u16  last lost parent
     8  u32  uptime ms, modulo uint32
-   12  u32  SDK poll rate ms last read or set
+   12  u32  ms since the parent last acknowledged a keepalive poll;
+            0xFFFFFFFF none since boot
    16  u32  current parent age ms (0 while not joined)
    20  u32  last recovery duration ms
    24  u32  longest recovery duration ms
    28  u32  loss episodes
    32  u32  parent changes
    36  u32  same-parent rejoins
-   40  u16  poll-rate set failures
+   40  u16  keepalive poll failures (refused, not acknowledged, or no
+            confirm within 10 s)
    42  u16  reporting-table restore failures
    44  u16  accepted Move / 46 Step / 48 MoveToLevel commands
    50  u16  Stop commands
@@ -71,7 +73,7 @@ def decode_link_snapshot(data: bytes) -> dict:
             f"unsupported link version {data[0]}, want {LINK_VERSION}")
     flags_raw = data[1]
     parent, prev, lost = struct.unpack_from("<3H", data, 2)
-    (uptime, poll, parent_age, last_rec, max_rec, losses, changes,
+    (uptime, ack_age, parent_age, last_rec, max_rec, losses, changes,
      same) = struct.unpack_from("<8I", data, 8)
     (poll_fail, restore_fail, move, step, mtl, stop, dup,
      src) = struct.unpack_from("<8H", data, 40)
@@ -86,14 +88,14 @@ def decode_link_snapshot(data: bytes) -> dict:
         "previous_parent": _addr(prev),
         "last_lost_parent": _addr(lost),
         "uptime_ms": uptime,
-        "poll_rate_ms": poll,
+        "keepalive_ack_age_ms": None if ack_age == 0xFFFFFFFF else ack_age,
         "parent_age_ms": parent_age,
         "last_recovery_ms": last_rec,
         "max_recovery_ms": max_rec,
         "loss_episodes": losses,
         "parent_changes": changes,
         "same_parent_rejoins": same,
-        "poll_set_failures": poll_fail,
+        "keepalive_failures": poll_fail,
         "report_restore_failures": restore_fail,
         "level": {
             "move": move,

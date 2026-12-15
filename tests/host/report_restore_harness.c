@@ -173,10 +173,35 @@ static int run_all(void)
     boot(NV_SUCC);
     assert(table_clear() && g_report_restore_failures == 5u);
 
+    /* Foreign profile id. */
+    ed009_table();
+    g_nv_image.reportCfgInfo[1].profileID = 0xC05Eu;
+    boot(NV_SUCC);
+    assert(table_clear() && g_report_restore_failures == 6u);
+
+    /* Gap from a removed entry: the slot behind it is re-armed too, and
+     * stale saved countdowns restart from the configured intervals. */
+    ed009_table();
+    g_nv_image.reportCfgInfo[3] = g_nv_image.reportCfgInfo[1];
+    memset(&g_nv_image.reportCfgInfo[1], 0, sizeof(reportCfgInfo_t));
+    g_nv_image.reportCfgInfo[0].minIntCnt = 0u;
+    g_nv_image.reportCfgInfo[0].maxIntCnt = 0u;
+    g_nv_image.reportCfgInfo[3].minIntCnt = 0xFFFFu;
+    boot(NV_SUCC);
+    assert(g_report_restore_failures == 6u && reportingTab.reportNum == 2u);
+    assert(reportingTab.reportCfgInfo[3].used == 1u);
+    for (i = 0u; i < sizeof(reportingTab.reportCfgInfo[3].prevData); i++) {
+        assert(reportingTab.reportCfgInfo[3].prevData[i] == 0xFFu);
+    }
+    assert(reportingTab.reportCfgInfo[0].minIntCnt == 0xFFFFu &&
+           reportingTab.reportCfgInfo[0].maxIntCnt == 3600u);
+    assert(reportingTab.reportCfgInfo[3].minIntCnt == 1u &&
+           reportingTab.reportCfgInfo[3].maxIntCnt == 3600u);
+
     /* Erased-flash pattern. */
     memset(&g_nv_image, 0xFF, sizeof(g_nv_image));
     boot(NV_SUCC);
-    assert(table_clear() && g_report_restore_failures == 6u);
+    assert(table_clear() && g_report_restore_failures == 7u);
 
     printf("REPORT_RESTORE_P8=PASS reads=%u failures=%u\n", g_nv_reads,
            (unsigned)g_report_restore_failures);

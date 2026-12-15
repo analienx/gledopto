@@ -26,14 +26,16 @@ extern "C" {
  *   4  u16  previous parent
  *   6  u16  last lost parent
  *   8  u32  uptime ms, modulo uint32
- *  12  u32  SDK poll rate ms last read or set
+ *  12  u32  ms since the parent last acknowledged a keepalive poll;
+ *           0xFFFFFFFF none since boot
  *  16  u32  current parent age ms (0 while not joined)
  *  20  u32  last recovery duration ms
  *  24  u32  longest recovery duration ms
  *  28  u32  loss episodes
  *  32  u32  parent changes
  *  36  u32  same-parent rejoins
- *  40  u16  poll-rate set failures
+ *  40  u16  keepalive poll failures (refused, not acknowledged, or no
+ *           confirm within 10 s)
  *  42  u16  reporting-table restore failures
  *  44  u16  accepted Move commands
  *  46  u16  accepted Step commands

@@ -16,17 +16,22 @@ extern "C" {
  * proactively; it lives in RAM and restarts empty on every boot.
  *
  * Keepalive: an RX-on-idle End Device still renews its parent child entry
- * through MAC data polls. The poll interval is verified right after every
- * join and every 60 s. A disabled (0) or slower-than-60 s rate is replaced
- * by 60 s; any faster valid SDK rate is kept. A refused set retries after
- * 5 s, 15 s, then every 60 s. Verification is suspended while
- * commissioning, recovery or an OTA transfer runs.
+ * through MAC data polls. The pinned SDK refuses a poll rate on an RX-on
+ * build (zdo_set_pollRate returns ZDO_NOT_SUPPORTED), so the target sends
+ * one explicit poll (zb_endDeviceSyncReq) right after every join and every
+ * 60 s and reports the NLME-SYNC.confirm. A refused request, a failed
+ * confirm or no confirm within 10 s retries after 5 s, 15 s, then every
+ * 60 s; the SDK counts the same failures toward its own parent-loss
+ * rejoin. Polls are suspended while commissioning, recovery or an OTA
+ * transfer runs.
  *
  * Adaptive parent: two losses of the same parent, or three losses of any
  * parent, inside 10 minutes ask the next rejoin to skip the SDK's
  * previous-parent-first preference, but only when the build proved that
- * the SDK honours it (adaptive_available). A successful join restores the
- * default; 30 minutes of stable membership clear the loss history.
+ * the SDK honours it (adaptive_available). The SDK then takes the strongest
+ * candidate, which may still be the previous parent. A successful join
+ * restores the default; 30 minutes of stable membership clear the loss
+ * history.
  *
  * Episodes: repeated loss/failure reports during one recovery count once.
  * A loss episode ends at the next joined observation, which records the
@@ -36,7 +41,7 @@ extern "C" {
 
 #define GLSD301P_LINK_ADDR_UNKNOWN 0xFFFFu
 #define GLSD301P_LINK_KEEPALIVE_MAX_MS 60000u
-#define GLSD301P_LINK_VERIFY_MS 60000u
+#define GLSD301P_LINK_CONFIRM_TIMEOUT_MS 10000u
 #define GLSD301P_LINK_LOSS_WINDOW_MS 600000u
 #define GLSD301P_LINK_STABLE_CLEAR_MS 1800000u
 #define GLSD301P_LINK_LOSS_HISTORY 8u
@@ -67,8 +72,11 @@ typedef struct {
     uint32_t loss_episodes;
     uint32_t parent_changes;
     uint32_t same_parent_rejoins;
-    uint32_t poll_rate_ms;
-    uint16_t poll_set_failures;
+    bool poll_in_flight;
+    bool poll_acked;
+    uint32_t poll_sent_ms;
+    uint32_t last_ack_ms;
+    uint16_t poll_failures;
     uint8_t retry_step;
     uint32_t keepalive_due_ms;
     uint8_t loss_count;
@@ -102,21 +110,26 @@ void glsd301p_link_note_ota(glsd301p_link_t *link, bool active);
 bool glsd301p_link_prefer_previous_parent(const glsd301p_link_t *link);
 
 /*
- * 1 s tick. busy covers commissioning and recovery activity. Returns true
- * when the caller must read the SDK poll rate now and report it through
- * glsd301p_link_note_poll_rate().
+ * 1 s tick. busy covers commissioning and recovery activity. Expires an
+ * unconfirmed poll, then returns true when the caller must send one
+ * keepalive poll now and report it through glsd301p_link_note_poll_sent().
  */
 bool glsd301p_link_tick(glsd301p_link_t *link, bool busy, uint32_t now_ms);
 
-/*
- * Report the SDK's current poll rate. Returns the rate the caller must
- * request (then report via glsd301p_link_note_poll_set()), or 0 to keep.
- */
-uint32_t glsd301p_link_note_poll_rate(glsd301p_link_t *link,
-                                      uint32_t current_ms, uint32_t now_ms);
+/* The stack accepted (or refused) the keepalive poll request. */
+void glsd301p_link_note_poll_sent(glsd301p_link_t *link, bool accepted,
+                                  uint32_t now_ms);
 
-void glsd301p_link_note_poll_set(glsd301p_link_t *link, uint32_t rate_ms,
-                                 bool ok, uint32_t now_ms);
+/*
+ * NLME-SYNC.confirm. parent_acked: the parent acknowledged the poll.
+ * Ignored unless a keepalive poll is in flight.
+ */
+void glsd301p_link_note_poll_confirm(glsd301p_link_t *link, bool parent_acked,
+                                     uint32_t now_ms);
+
+/* Age of the last acknowledged poll; 0xFFFFFFFF when none since boot. */
+uint32_t glsd301p_link_ack_age_ms(const glsd301p_link_t *link,
+                                  uint32_t now_ms);
 
 /* 0x0000..0xFFF7 are assignable short addresses. */
 bool glsd301p_link_addr_valid(uint16_t addr);

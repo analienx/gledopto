@@ -486,7 +486,7 @@ static uint8_t glsd301p_control_level_sample(glsd301p_control_ctx_t *ctx,
             next = glsd301p_control_clamp_level(
                 ctx, (uint16_t)lv->current_level + step);
         } else {
-            next = lv->current_level > step
+            next = (uint16_t)lv->current_level > (uint16_t)ctx->min_level + step
                        ? (uint8_t)(lv->current_level - step)
                        : ctx->min_level;
         }

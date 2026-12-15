@@ -16,34 +16,47 @@ static uint16_t rd16(const uint8_t *p)
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
-static void test_keepalive_verify_keep_faster_and_set(void)
+/* Send one poll at now_ms and confirm it ok_after ms later. */
+static void poll_ok(glsd301p_link_t *l, uint32_t now_ms, uint32_t ok_after)
+{
+    assert(glsd301p_link_tick(l, false, now_ms));
+    glsd301p_link_note_poll_sent(l, true, now_ms);
+    glsd301p_link_note_poll_confirm(l, true, now_ms + ok_after);
+}
+
+static void test_keepalive_poll_cadence_and_confirm(void)
 {
     glsd301p_link_t l;
 
     glsd301p_link_init(&l, true);
-    /* Not joined: never touches the poll rate. */
+    /* Not joined: never polls; no ack since boot. */
     assert(!glsd301p_link_tick(&l, false, 0u));
+    assert(glsd301p_link_ack_age_ms(&l, 0u) == 0xFFFFFFFFu);
 
     glsd301p_link_note_joined(&l, 0x1234u, 1000u);
     assert(l.joined && l.parent_short == 0x1234u);
-    /* Verified immediately after the join. */
+    /* Polled immediately after the join; nothing else while in flight. */
     assert(glsd301p_link_tick(&l, false, 1000u));
-    /* A faster valid SDK rate is kept. */
-    assert(glsd301p_link_note_poll_rate(&l, 1000u, 1000u) == 0u);
-    assert(l.keepalive_verified && l.poll_rate_ms == 1000u);
-    /* Re-verified every 60 s, not before. */
+    glsd301p_link_note_poll_sent(&l, true, 1000u);
+    assert(!l.keepalive_verified && l.poll_in_flight);
+    assert(!glsd301p_link_tick(&l, false, 1500u));
+    glsd301p_link_note_poll_confirm(&l, true, 1200u);
+    assert(l.keepalive_verified && !l.poll_in_flight);
+    assert(glsd301p_link_ack_age_ms(&l, 4200u) == 3000u);
+    /* A stray confirm (none in flight) changes nothing. */
+    glsd301p_link_note_poll_confirm(&l, false, 2000u);
+    assert(l.keepalive_verified && l.poll_failures == 0u);
+    /* Next poll 60 s after the previous send, not before. */
     assert(!glsd301p_link_tick(&l, false, 60999u));
-    assert(glsd301p_link_tick(&l, false, 61000u));
-    /* Exactly the ceiling is kept. */
-    assert(glsd301p_link_note_poll_rate(&l, 60000u, 61000u) == 0u);
-    /* Missing or slower rate: replaced by 60 s. */
+    poll_ok(&l, 61000u, 100u);
+    assert(!glsd301p_link_tick(&l, false, 120999u));
     assert(glsd301p_link_tick(&l, false, 121000u));
-    assert(glsd301p_link_note_poll_rate(&l, 0u, 121000u) ==
-           GLSD301P_LINK_KEEPALIVE_MAX_MS);
-    glsd301p_link_note_poll_set(&l, 60000u, true, 121000u);
-    assert(l.keepalive_verified && l.poll_rate_ms == 60000u);
-    assert(glsd301p_link_note_poll_rate(&l, 300000u, 181000u) ==
-           GLSD301P_LINK_KEEPALIVE_MAX_MS);
+    /* Rejoin while a poll is in flight: the new join polls at once. */
+    glsd301p_link_note_poll_sent(&l, true, 121000u);
+    (void)glsd301p_link_note_parent_lost(&l, 122000u);
+    assert(!l.poll_in_flight && !l.keepalive_verified);
+    glsd301p_link_note_joined(&l, 0x1234u, 130000u);
+    assert(glsd301p_link_tick(&l, false, 130000u));
 }
 
 static void test_keepalive_retry_backoff(void)
@@ -53,27 +66,44 @@ static void test_keepalive_retry_backoff(void)
 
     glsd301p_link_init(&l, true);
     glsd301p_link_note_joined(&l, 0x0000u, t);
+    /* Refused by the stack (no buffer, not joined). */
     assert(glsd301p_link_tick(&l, false, t));
-    glsd301p_link_note_poll_set(&l, 60000u, false, t);
-    assert(!l.keepalive_verified && l.poll_set_failures == 1u);
+    glsd301p_link_note_poll_sent(&l, false, t);
+    assert(!l.keepalive_verified && l.poll_failures == 1u);
     assert(!glsd301p_link_tick(&l, false, t + 4999u));
     assert(glsd301p_link_tick(&l, false, t + 5000u));
     t += 5000u;
-    glsd301p_link_note_poll_set(&l, 60000u, false, t);
-    assert(!glsd301p_link_tick(&l, false, t + 14999u));
-    assert(glsd301p_link_tick(&l, false, t + 15000u));
-    t += 15000u;
-    glsd301p_link_note_poll_set(&l, 60000u, false, t);
+    /* Parent did not acknowledge (MAC NO_ACK). */
+    glsd301p_link_note_poll_sent(&l, true, t);
+    glsd301p_link_note_poll_confirm(&l, false, t + 50u);
+    assert(l.poll_failures == 2u && !l.poll_in_flight);
+    assert(!glsd301p_link_tick(&l, false, t + 50u + 14999u));
+    assert(glsd301p_link_tick(&l, false, t + 50u + 15000u));
+    t += 50u + 15000u;
+    /* No confirm at all: expires after 10 s, then the 60 s step. */
+    glsd301p_link_note_poll_sent(&l, true, t);
+    assert(!glsd301p_link_tick(&l, false, t + 9999u));
+    assert(l.poll_in_flight && l.poll_failures == 2u);
+    assert(!glsd301p_link_tick(&l, false, t + 10000u));
+    assert(!l.poll_in_flight && l.poll_failures == 3u);
+    t += 10000u;
+    assert(!glsd301p_link_tick(&l, false, t + 59999u));
     assert(glsd301p_link_tick(&l, false, t + 60000u));
     t += 60000u;
     /* Stays at 60 s. */
-    glsd301p_link_note_poll_set(&l, 60000u, false, t);
+    glsd301p_link_note_poll_sent(&l, false, t);
     assert(!glsd301p_link_tick(&l, false, t + 59999u));
     assert(glsd301p_link_tick(&l, false, t + 60000u));
-    assert(l.poll_set_failures == 4u);
+    assert(l.poll_failures == 4u);
     /* Success resets the ladder. */
-    glsd301p_link_note_poll_set(&l, 60000u, true, t + 60000u);
+    glsd301p_link_note_poll_sent(&l, true, t + 60000u);
+    glsd301p_link_note_poll_confirm(&l, true, t + 60100u);
     assert(l.retry_step == 0u && l.keepalive_verified);
+    /* The in-flight timeout also runs while busy. */
+    assert(glsd301p_link_tick(&l, false, t + 120000u));
+    glsd301p_link_note_poll_sent(&l, true, t + 120000u);
+    assert(!glsd301p_link_tick(&l, true, t + 130000u));
+    assert(!l.poll_in_flight && l.poll_failures == 5u);
 }
 
 static void test_keepalive_suspended_busy_and_ota(void)
@@ -108,7 +138,7 @@ static void test_keepalive_wraps(void)
 
     glsd301p_link_init(&l, true);
     glsd301p_link_note_joined(&l, 0x0001u, t);
-    assert(glsd301p_link_note_poll_rate(&l, 1000u, t) == 0u);
+    poll_ok(&l, t, 0u);
     /* Due = t + 60 s wraps past zero; not due early, due on time. */
     assert(!glsd301p_link_tick(&l, false, t + 59999u));
     assert(glsd301p_link_tick(&l, false, t + 60000u));
@@ -235,7 +265,7 @@ static void test_diag_layout(void)
     assert(rd32(out + 8) == 0x01020304u);
 
     glsd301p_link_note_joined(&l, 0x0000u, 1000u);
-    (void)glsd301p_link_note_poll_rate(&l, 60000u, 1000u);
+    poll_ok(&l, 1000u, 0u);
     memset(&st, 0, sizeof(st));
     st.move = 3u;
     st.step = 4u;
@@ -259,7 +289,7 @@ static void test_diag_layout(void)
                       GLSD301P_LINK_DIAG_FLAG_PARENT_VALID));
     /* 0x0000 (coordinator) is a valid parent. */
     assert(rd16(out + 2) == 0x0000u);
-    assert(rd32(out + 12) == 60000u);
+    assert(rd32(out + 12) == 3000u && rd16(out + 40) == 0u);
     assert(rd32(out + 16) == 3000u);
     assert(rd16(out + 42) == 2u);
     assert(rd16(out + 44) == 3u && rd16(out + 46) == 4u);
@@ -283,7 +313,7 @@ static void test_diag_layout(void)
 
 int main(void)
 {
-    test_keepalive_verify_keep_faster_and_set();
+    test_keepalive_poll_cadence_and_confirm();
     test_keepalive_retry_backoff();
     test_keepalive_suspended_busy_and_ota();
     test_keepalive_wraps();

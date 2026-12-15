@@ -102,7 +102,16 @@ def validate_target_manifest(manifest_path: Path, inner_path: Path) -> dict:
         "STARTUP_BOOT_VOLTAGE_INDEPENDENT": "PASS",
         "SDK_BOOT_VOLTAGE_LOOP": "ABSENT",
         "OTA_CLIENT_QUERY": "AFTER_JOIN_AND_FAILED_TRANSFER_43200S_SDK_P7_NO_STUCK_DOWNLOAD",
+        # ED-010 link/reporting contract.
+        "LINK_SNAPSHOT": "RAM_V1_64B_BASIC_0xFF12_READONLY_1S_OWNED",
+        "KEEPALIVE": "NLME_SYNC_POLL_60S_CONFIRM_10S_RETRY_5_15_60S_SUSPEND_REJOIN_OTA_NO_POLL_RATE",
+        "REPORTING": "SDK_TABLE_8_P8_VALIDATED_RESTORE_DEFAULTS_MISSING_ONLY_ONOFF_0_600_LEVEL_1_600_1_SERVICE_1S",
+        "LEVEL_TICK": "40MS_ADVANCE_TO_NOW_DEDUP_8_350MS",
     }
+    if fields.get("ADAPTIVE_PARENT") not in ("AVAILABLE", "UNAVAILABLE"):
+        raise EndDeviceOtaError("build manifest ADAPTIVE_PARENT missing or unknown")
+    if not any(k.startswith("SDK_PATCH_P8-") and k.endswith("_PATCHED") for k in fields):
+        raise EndDeviceOtaError("build manifest lacks the P8 reporting-restore SDK patch")
     missing = sorted(k for k in expected if k not in fields)
     if missing:
         raise EndDeviceOtaError(f"build manifest missing fields: {', '.join(missing)}")
