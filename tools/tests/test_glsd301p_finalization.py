@@ -77,6 +77,13 @@ def target_manifest(path: Path, inner_path: Path) -> None:
         "STARTUP_BOOT_VOLTAGE_INDEPENDENT": "PASS",
         "SDK_BOOT_VOLTAGE_LOOP": "ABSENT",
         "OTA_CLIENT_QUERY": "AFTER_JOIN_AND_FAILED_TRANSFER_43200S_SDK_P7_NO_STUCK_DOWNLOAD",
+        # ED-010 link/reporting contract.
+        "LINK_SNAPSHOT": "RAM_V1_64B_BASIC_0xFF12_READONLY_1S_OWNED",
+        "KEEPALIVE": "NLME_SYNC_POLL_60S_CONFIRM_10S_RETRY_5_15_60S_SUSPEND_REJOIN_OTA_NO_POLL_RATE",
+        "REPORTING": "SDK_TABLE_8_P8_VALIDATED_RESTORE_DEFAULTS_MISSING_ONLY_ONOFF_0_600_LEVEL_1_600_1_SERVICE_1S",
+        "LEVEL_TICK": "40MS_ADVANCE_TO_NOW_DEDUP_8_350MS",
+        "ADAPTIVE_PARENT": "AVAILABLE",
+        "SDK_PATCH_P8-report-restore-validate_PATCHED": "0" * 64,
         "FINAL_BINARY_SIZE": str(len(inner)),
         "TEXT_VMA": "0x00001560",
         "PHYSICAL_BANK_B_END_EXCLUSIVE": hex(0x40000 + len(inner)),
@@ -194,7 +201,7 @@ class FinalizationTests(unittest.TestCase):
             parsed = wrapper.validate_ota(ota.read_bytes())
             self.assertEqual(parsed["manufacturerCode"], 0x124F)
             self.assertEqual(parsed["imageType"], 0x1416)
-            self.assertEqual(parsed["fileVersion"], 0x7F0A0001)
+            self.assertEqual(parsed["fileVersion"], 0x7F0B0001)
             self.assertEqual((parsed["hardwareVersionMin"], parsed["hardwareVersionMax"]), (2, 2))
             self.assertTrue(meta["bankNeutral"])
             self.assertEqual(meta["physicalBootTargets"], [0, 0x40000])
@@ -475,6 +482,75 @@ class FinalizationTests(unittest.TestCase):
             ota_source, app_cfg.replace("ZCL_WWAH_SUPPORT 0", "ZCL_WWAH_SUPPORT 1"), target
         )
         self.assertFalse(bad["pass"])
+
+    def test_ed009_rollback_is_pinned_validated_downgrade(self) -> None:
+        ed009 = release_plan.ED009_FILE_VERSION
+        with mock.patch.object(wrapper, "DEFAULT_FILE_VERSION", ed009):
+            image = wrapper.build_ota(finalized_inner(ed009))
+        url = "https://example.invalid/ed009.ota"
+        newer = wrapper.DEFAULT_FILE_VERSION
+        # Unpinned bytes are refused even when they parse as ED-009.
+        with self.assertRaisesRegex(release_plan.ReleasePlanError, "pinned ED-009"):
+            release_plan.ed009_rollback_request(image, url, newer)
+        pins = {"ED009_SHA256": hashlib.sha256(image).hexdigest(),
+                "ED009_SHA512": hashlib.sha512(image).hexdigest()}
+        with mock.patch.multiple(release_plan, **pins):
+            req = release_plan.ed009_rollback_request(image, url, newer)
+            self.assertEqual(req["topic"], release_plan.DOWNGRADE_TOPIC)
+            self.assertEqual(req["payload"], {"id": wrapper.TARGET_IEEE, "url": url})
+            self.assertEqual((req["expectedFileVersion"], req["expectedServedSha512"]),
+                             (ed009, pins["ED009_SHA512"]))
+            self.assertTrue(req["isDowngrade"] and req["requiresReachableDevice"])
+            with self.assertRaisesRegex(release_plan.ReleasePlanError, "strict downgrade"):
+                release_plan.ed009_rollback_request(image, url, ed009)
+            with self.assertRaisesRegex(release_plan.ReleasePlanError, "not an index"):
+                release_plan.ed009_rollback_request(image, "https://example.invalid/index.json", newer)
+        # Pinned hash but the wrong header version: refused.
+        wrong = wrapper.build_ota(finalized_inner(newer))
+        with mock.patch.multiple(release_plan, ED009_SHA256=hashlib.sha256(wrong).hexdigest(),
+                                 ED009_SHA512=hashlib.sha512(wrong).hexdigest()):
+            with self.assertRaisesRegex(release_plan.ReleasePlanError, "valid ED-009"):
+                release_plan.ed009_rollback_request(wrong, url, newer)
+        with self.assertRaisesRegex(release_plan.ReleasePlanError, "both the image and its URL"):
+            release_plan.build_plan(Path("c.ota"), Path("s.json"), Path("p.json"),
+                                    "https://example.invalid/c.ota", rollback_url=url)
+
+    def test_ed009_upgrade_plan_needs_no_stock_preflight_but_a_pinned_rollback(self) -> None:
+        ed009 = release_plan.ED009_FILE_VERSION
+        with mock.patch.object(wrapper, "DEFAULT_FILE_VERSION", ed009):
+            image = wrapper.build_ota(finalized_inner(ed009))
+        pins = {"ED009_SHA256": hashlib.sha256(image).hexdigest(),
+                "ED009_SHA512": hashlib.sha512(image).hexdigest()}
+        url, back = "https://example.invalid/candidate.ota", "https://example.invalid/ed009.ota"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            candidate, sidecar = self._candidate(root)
+            rollback = root / "ed009.ota"
+            rollback.write_bytes(image)
+            with self.assertRaisesRegex(release_plan.ReleasePlanError, "pinned ED-009"):
+                release_plan.build_ed009_upgrade_plan(candidate, sidecar, url, rollback, back)
+            with mock.patch.multiple(release_plan, **pins):
+                plan = release_plan.build_ed009_upgrade_plan(candidate, sidecar, url, rollback, back)
+                self.assertEqual(plan["planType"], "GLSD301P_ED009_UPGRADE_REVIEW")
+                self.assertFalse(plan["authorizationGranted"] or plan["executionPermitted"])
+                self.assertEqual(plan["plannedUpdateRequest"]["topic"], release_plan.UPDATE_TOPIC)
+                self.assertEqual(plan["plannedUpdateRequest"]["expectedServedSha512"],
+                                 json.loads(sidecar.read_text())["sha512"])
+                self.assertEqual(plan["plannedRollbackRequest"]["expectedFileVersion"], ed009)
+                with self.assertRaisesRegex(release_plan.ReleasePlanError, "differ"):
+                    release_plan.build_ed009_upgrade_plan(candidate, sidecar, url, rollback, url)
+                with mock.patch.object(release_plan, "ED009_FILE_VERSION", wrapper.DEFAULT_FILE_VERSION), \
+                        self.assertRaisesRegex(release_plan.ReleasePlanError, "newer than the installed"):
+                    release_plan.build_ed009_upgrade_plan(candidate, sidecar, url, rollback, back)
+            out = root / "plan.json"
+            with self.assertRaises(SystemExit):  # the upgrade mode refuses a stock preflight
+                release_plan.main([str(candidate), str(sidecar), str(sidecar), "--url", url,
+                                   "--upgrade-from-ed009", "--rollback-image", str(rollback),
+                                   "--rollback-url", back, "--out", str(out)])
+            with self.assertRaises(SystemExit):  # and cannot run without the rollback
+                release_plan.main([str(candidate), str(sidecar), "--url", url,
+                                   "--upgrade-from-ed009", "--out", str(out)])
+            self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

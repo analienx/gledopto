@@ -102,7 +102,16 @@ def validate_target_manifest(manifest_path: Path, inner_path: Path) -> dict:
         "STARTUP_BOOT_VOLTAGE_INDEPENDENT": "PASS",
         "SDK_BOOT_VOLTAGE_LOOP": "ABSENT",
         "OTA_CLIENT_QUERY": "AFTER_JOIN_AND_FAILED_TRANSFER_43200S_SDK_P7_NO_STUCK_DOWNLOAD",
+        # ED-010 link/reporting contract.
+        "LINK_SNAPSHOT": "RAM_V1_64B_BASIC_0xFF12_READONLY_1S_OWNED",
+        "KEEPALIVE": "NLME_SYNC_POLL_60S_CONFIRM_10S_RETRY_5_15_60S_SUSPEND_REJOIN_OTA_NO_POLL_RATE",
+        "REPORTING": "SDK_TABLE_8_P8_VALIDATED_RESTORE_DEFAULTS_MISSING_ONLY_ONOFF_0_600_LEVEL_1_600_1_SERVICE_1S",
+        "LEVEL_TICK": "40MS_ADVANCE_TO_NOW_DEDUP_8_350MS",
     }
+    if fields.get("ADAPTIVE_PARENT") not in ("AVAILABLE", "UNAVAILABLE"):
+        raise EndDeviceOtaError("build manifest ADAPTIVE_PARENT missing or unknown")
+    if not any(k.startswith("SDK_PATCH_P8-") and k.endswith("_PATCHED") for k in fields):
+        raise EndDeviceOtaError("build manifest lacks the P8 reporting-restore SDK patch")
     missing = sorted(k for k in expected if k not in fields)
     if missing:
         raise EndDeviceOtaError(f"build manifest missing fields: {', '.join(missing)}")
@@ -228,7 +237,7 @@ def build_ota(inner: bytes) -> bytes:
     return result
 
 
-def validate_ota(data: bytes) -> dict:
+def validate_ota(data: bytes, file_version: int = DEFAULT_FILE_VERSION) -> dict:
     if len(data) < OTA_HEADER_LEN + 6:
         raise EndDeviceOtaError("OTA is too short")
     magic, header_ver, header_len, field_control, mfr, image, version, stack, name, total = struct.unpack_from(
@@ -241,7 +250,7 @@ def validate_ota(data: bytes) -> dict:
     if (mfr, image, version, stack) != (
         DEFAULT_MANUFACTURER,
         DEFAULT_IMAGE_TYPE,
-        DEFAULT_FILE_VERSION,
+        file_version,
         ZIGBEE_STACK_VERSION,
     ):
         raise EndDeviceOtaError("outer Zigbee OTA identity mismatch")
@@ -262,7 +271,7 @@ def validate_ota(data: bytes) -> dict:
         inner,
         manufacturer_code=DEFAULT_MANUFACTURER,
         image_type=DEFAULT_IMAGE_TYPE,
-        file_version=DEFAULT_FILE_VERSION,
+        file_version=file_version,
         max_final_size=BANK_A_SLOT_END,
     )
     return {

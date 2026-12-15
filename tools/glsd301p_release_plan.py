@@ -37,6 +37,14 @@ Z2M_SEMANTICS_SOURCE = "zigbee2mqtt 2.1.3-2.14.3 / zigbee-herdsman 11.2.0 (publi
 UPDATE_TOPIC = "zigbee2mqtt/bridge/request/device/ota_update/update"
 DOWNGRADE_TOPIC = UPDATE_TOPIC + "/downgrade"
 
+# ED-009 rollback: the hosted-build OTA installed 2026-11-14 (CI artifact
+# expired; private copy re-hashed 2026-12-14). Pinned, never taken on trust.
+ED009_FILE_VERSION = 0x7F0A0001
+ED009_SHA256 = "d93ed2f8d091dbca2f607da2d418767050f9fb0236fca5f5cf3e4629a63e3fd9"
+ED009_SHA512 = (
+    "b37c5c523d00fba8b45968e15bdc8adbd5fdede64912ca08fe5e8324af6486272554302e3ebeea979b6935f0029bc548d801da3e7fb24f6a0cefb3066c4f76d8"
+)
+
 
 def _valid_url(url: str) -> bool:
     parsed = urlparse(url)
@@ -65,13 +73,121 @@ def _validated_vendor_recovery(preflight: dict, candidate_file_version: object) 
     return vendor
 
 
+def ed009_rollback_request(image: bytes, url: str, candidate_file_version: int) -> dict:
+    """Planned /downgrade request back to the pinned ED-009 image, or raise."""
+    if not _valid_url(url) or urlparse(url).path.lower().endswith(".json"):
+        raise ReleasePlanError("rollback URL must be an explicit http(s) image URL, not an index")
+    if hashlib.sha256(image).hexdigest() != ED009_SHA256 or hashlib.sha512(image).hexdigest() != ED009_SHA512:
+        raise ReleasePlanError("rollback image is not the pinned ED-009 OTA")
+    try:
+        version = validate_ota(image, file_version=ED009_FILE_VERSION)["fileVersion"]
+    except EndDeviceOtaError as exc:
+        raise ReleasePlanError(f"rollback image is not a valid ED-009 End Device OTA: {exc}") from exc
+    if not version < candidate_file_version:
+        raise ReleasePlanError("ED-009 rollback must be a strict downgrade from the candidate fileVersion")
+    return {
+        "topic": DOWNGRADE_TOPIC,
+        "payload": {"id": TARGET_IEEE, "url": url},
+        "isDowngrade": True,
+        "expectedServedSha512": ED009_SHA512,
+        "expectedFileVersion": version,
+        "z2mVerifiesImageHash": False,
+        # Reachability is required: a downgrade cannot recover an unbootable image.
+        "requiresReachableDevice": True,
+    }
+
+
+def _bound_candidate(candidate: Path, sidecar_path: Path) -> tuple[bytes, dict, str, str, int]:
+    """Candidate bytes bound to their quarantine sidecar; version from the OTA header."""
+    data = candidate.read_bytes()
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    digest256 = hashlib.sha256(data).hexdigest()
+    digest512 = hashlib.sha512(data).hexdigest()
+    if sidecar.get("targetIeee") != TARGET_IEEE:
+        raise ReleasePlanError("candidate sidecar is not locked to the production IEEE")
+    if sidecar.get("bytes") != len(data):
+        raise ReleasePlanError("candidate byte count differs from quarantine sidecar")
+    if sidecar.get("sha256") != digest256 or sidecar.get("sha512") != digest512:
+        raise ReleasePlanError("candidate bytes do not match quarantine hashes")
+    if sidecar.get("authorizationGranted") is not False:
+        raise ReleasePlanError("candidate sidecar authorization must be literal false")
+    try:
+        header_version = validate_ota(data)["fileVersion"]
+    except EndDeviceOtaError as exc:
+        raise ReleasePlanError(f"candidate is not a valid End Device OTA: {exc}") from exc
+    if sidecar.get("fileVersion") != header_version:
+        raise ReleasePlanError("sidecar fileVersion does not match the candidate OTA header")
+    return data, sidecar, digest256, digest512, header_version
+
+
+def build_ed009_upgrade_plan(
+    candidate: Path,
+    sidecar_path: Path,
+    url: str,
+    rollback_image: Path,
+    rollback_url: str,
+) -> dict:
+    """Inert plan for the custom-to-custom ED-009 -> candidate upgrade.
+
+    The stock-to-custom preflight does not model this step; its recovery is
+    the pinned ED-009 rollback (a /downgrade that needs a reachable device),
+    so the rollback is mandatory here.
+    """
+    if not _valid_url(url) or urlparse(url).path.lower().endswith(".json"):
+        raise ReleasePlanError("candidate URL must be an explicit http(s) image URL, not an index")
+    if rollback_url == url:
+        raise ReleasePlanError("rollback URL must differ from the candidate URL")
+    data, sidecar, digest256, digest512, header_version = _bound_candidate(candidate, sidecar_path)
+    if not ED009_FILE_VERSION < header_version:
+        raise ReleasePlanError("candidate must be newer than the installed ED-009")
+    rollback = ed009_rollback_request(rollback_image.read_bytes(), rollback_url, header_version)
+    return {
+        "schema": 1,
+        "planType": "GLSD301P_ED009_UPGRADE_REVIEW",
+        "targetIeee": TARGET_IEEE,
+        "usesGlobalOverrideIndex": False,
+        "installedFileVersion": ED009_FILE_VERSION,
+        "candidateUrl": url,
+        "candidate": {
+            "file": candidate.name,
+            "bytes": len(data),
+            "sha256": digest256,
+            "sha512": digest512,
+            "sourceHead": sidecar.get("sourceHead"),
+            "fileVersion": header_version,
+        },
+        "plannedUpdateRequest": {
+            "topic": UPDATE_TOPIC,
+            "payload": {"id": TARGET_IEEE, "url": url},
+            "expectedServedSha512": digest512,
+            "z2mVerifiesImageHash": False,
+        },
+        "plannedRollbackRequest": rollback,
+        "authorizationGranted": False,
+        "AUTHORIZATION_GRANTED": False,
+        "executionPermitted": False,
+        "humanAuthorizationRequiredAfterPlan": True,
+        "stopBoundary": (
+            "This plan is inert. A separate explicit human authorization is required immediately "
+            "before any live per-device OTA request; the device must answer as ED-009 "
+            "(0x7F0A0001) when it is sent. A candidate that does not boot cannot be rolled back over the air."
+        ),
+    }
+
+
 def build_plan(
     candidate: Path,
     sidecar_path: Path,
     preflight_path: Path,
     url: str,
     recovery_url: str | None = None,
+    rollback_image: Path | None = None,
+    rollback_url: str | None = None,
 ) -> dict:
+    if (rollback_image is None) != (rollback_url is None):
+        raise ReleasePlanError("ED-009 rollback needs both the image and its URL")
+    if rollback_url is not None and rollback_url in (url, recovery_url):
+        raise ReleasePlanError("rollback URL must differ from the candidate and vendor recovery URLs")
     if not _valid_url(url):
         raise ReleasePlanError("candidate URL must be explicit http(s), not a file/global-index path")
     if recovery_url is not None and not _valid_url(recovery_url):
@@ -83,37 +199,18 @@ def build_plan(
             raise ReleasePlanError(
                 f"{name} URL ends in .json; Zigbee2MQTT would read it as an OTA index, not the image"
             )
-    data = candidate.read_bytes()
-    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    # The version ordering the /downgrade recovery relies on comes from the
+    # candidate bytes themselves, not from an unbound JSON field.
+    data, sidecar, digest256, digest512, header_version = _bound_candidate(candidate, sidecar_path)
     preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
-    digest256 = hashlib.sha256(data).hexdigest()
-    digest512 = hashlib.sha512(data).hexdigest()
-    if sidecar.get("targetIeee") != TARGET_IEEE:
-        raise ReleasePlanError("candidate sidecar is not locked to the production IEEE")
-    if sidecar.get("bytes") != len(data):
-        raise ReleasePlanError("candidate byte count differs from quarantine sidecar")
-    if sidecar.get("sha256") != digest256 or sidecar.get("sha512") != digest512:
-        raise ReleasePlanError("candidate bytes do not match quarantine hashes")
-    if sidecar.get("authorizationGranted") is not False:
-        raise ReleasePlanError("candidate sidecar authorization must be literal false")
     if preflight.get("targetIeee") != TARGET_IEEE:
         raise ReleasePlanError("preflight target IEEE mismatch")
     if preflight.get("AUTHORIZATION_GRANTED") is not False:
         raise ReleasePlanError("preflight authorization must be literal false")
     if preflight.get("candidate", {}).get("sha256") != digest256:
         raise ReleasePlanError("preflight is not bound to these candidate bytes")
-    # The version ordering the /downgrade recovery relies on must come from
-    # the candidate bytes themselves, not from an unbound JSON field.
-    try:
-        header_version = validate_ota(data)["fileVersion"]
-    except EndDeviceOtaError as exc:
-        raise ReleasePlanError(f"candidate is not a valid End Device OTA: {exc}") from exc
-    for name, declared in (
-        ("sidecar", sidecar.get("fileVersion")),
-        ("preflight", preflight.get("candidate", {}).get("fileVersion")),
-    ):
-        if declared != header_version:
-            raise ReleasePlanError(f"{name} fileVersion does not match the candidate OTA header")
+    if preflight.get("candidate", {}).get("fileVersion") != header_version:
+        raise ReleasePlanError("preflight fileVersion does not match the candidate OTA header")
 
     recovery_planned = recovery_url is not None
     vendor = (
@@ -162,6 +259,11 @@ def build_plan(
         "firstValidCustomBootRiskAccepted": preflight.get("firstValidCustomBootRiskAccepted") is True,
         "plannedUpdateRequest": request,
         "plannedRecoveryRequest": recovery_request,
+        "plannedRollbackRequest": (
+            ed009_rollback_request(rollback_image.read_bytes(), rollback_url, header_version)
+            if rollback_image is not None
+            else None
+        ),
         "recoveryPlanned": recovery_planned,
         "zigbee2mqtt": {
             "minimumVersionForUrlRequests": Z2M_MIN_VERSION_FOR_URL,
@@ -203,17 +305,35 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("candidate", type=Path)
     p.add_argument("sidecar", type=Path)
-    p.add_argument("preflight", type=Path)
+    p.add_argument("preflight", type=Path, nargs="?",
+                   help="stock-to-custom preflight; omit with --upgrade-from-ed009")
+    p.add_argument("--upgrade-from-ed009", action="store_true",
+                   help="plan the custom-to-custom ED-009 upgrade (no stock preflight; "
+                   "--rollback-image/--rollback-url required)")
     p.add_argument("--url", required=True)
     p.add_argument(
         "--recovery-url",
         help="explicit http(s) URL of the byte-identical vendor recovery OTA; "
         "without it the plan is never decision-ready",
     )
+    p.add_argument("--rollback-image", type=Path, help="the pinned ED-009 OTA, for a planned rollback")
+    p.add_argument("--rollback-url", help="explicit http(s) URL serving --rollback-image")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
+    if a.upgrade_from_ed009:
+        if a.preflight is not None or a.recovery_url is not None:
+            p.error("--upgrade-from-ed009 takes no stock preflight and no vendor recovery URL")
+        if a.rollback_image is None or a.rollback_url is None:
+            p.error("--upgrade-from-ed009 requires --rollback-image and --rollback-url")
+    elif a.preflight is None:
+        p.error("the preflight is required unless --upgrade-from-ed009 is given")
     try:
-        plan = build_plan(a.candidate, a.sidecar, a.preflight, a.url, a.recovery_url)
+        if a.upgrade_from_ed009:
+            plan = build_ed009_upgrade_plan(a.candidate, a.sidecar, a.url,
+                                            a.rollback_image, a.rollback_url)
+        else:
+            plan = build_plan(a.candidate, a.sidecar, a.preflight, a.url, a.recovery_url,
+                              a.rollback_image, a.rollback_url)
     except ReleasePlanError as exc:
         p.error(str(exc))
     a.out.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")

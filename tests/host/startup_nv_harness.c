@@ -50,6 +50,11 @@ int main(void){
         uint8_t report[sizeof(sentinel)];
         assert(nv_flashReadNew(1,NV_MODULE_ZCL,NV_ITEM_ZCL_REPORT,sizeof(report),report)==NV_SUCC);
         assert(memcmp(report,sentinel,sizeof(report))==0);
+        /* ED-010: reporting saves share NV_MODULE_ZCL with startup state. */
+        sentinel[0]=(uint8_t)(i*7u);
+        assert(nv_flashWriteNew(1,NV_MODULE_ZCL,NV_ITEM_ZCL_REPORT,sizeof(sentinel),sentinel)==NV_SUCC);
+        assert(nv_flashReadNew(1,NV_MODULE_ZCL,0xe6,sizeof(check),check)==NV_SUCC);
+        assert(memcmp(check,value,sizeof(check))==0);intact();
         if(i>5 && erases>prior && !captured){
             /* Exercise cuts inside real sector-copy writes and erases. */
             uint8_t completed[sizeof(media)];memcpy(completed,media,sizeof(media));
@@ -68,6 +73,6 @@ int main(void){
     assert(captured && erases>start+5 && cuts>=5);
     memset(media+0x3a000,0,4);memset(media+0x3b000,0,4);
     (void)nv_flashWriteNew(1,NV_MODULE_ZCL,0xe6,sizeof(value),value);intact();
-    printf("SDK_NV_ISOLATION=PASS 400 writes, rotations preserve reporting; 50 cut positions (%u actual cuts), invalid headers; APP/network unchanged\n",cuts);
+    printf("SDK_NV_ISOLATION=PASS 400 startup + 400 reporting writes, rotations preserve both; 50 cut positions (%u actual cuts), invalid headers; APP/network unchanged\n",cuts);
     return 0;
 }

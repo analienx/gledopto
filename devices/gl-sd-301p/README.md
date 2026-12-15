@@ -54,6 +54,68 @@ conversion by OTA (this unit was first converted by SWire) and vendor
 recovery by OTA. The repository README explains how to reuse it on another
 GL-SD-301P.
 
+## ED-010 candidate (in review, not installed)
+
+```text
+softwareBuildID    GLSD-ED-010
+fileVersion        0x7F0B0001 (APP_BUILD 0x0B)
+dateCode           UTC date of the built commit
+Basic 0xFF10/0xFF11 unchanged (48 B health, 10 B supply)
+Basic 0xFF12       v1 64-byte read-only link/dimming snapshot; read it alone
+```
+
+Changes against ED-009:
+
+- Keepalive: one MAC data poll (`zb_endDeviceSyncReq`) after every join and
+  every 60 s. The pinned `libzb_ed.a` refuses any poll rate on an RX-on device
+  (`zdo_set_pollRate` returns `ZDO_NOT_SUPPORTED`), so `zb_setPollRate` is
+  banned by the build. A refused poll, a missing parent ACK or no confirm
+  within 10 s retries after 5, 15 and 60 s. Independently, the SDK counts a
+  poll's MAC NO_ACK, like a failed unicast to the parent, toward its own
+  parent-loss rejoin after 5 in a row; an acknowledged poll resets the count.
+  Suspended during rejoin and OTA. No MQTT traffic.
+- Adaptive rejoin parent: after 2 losses of the same parent or 3 of any parent
+  within 10 minutes, the next rejoin does not prefer the previous parent. Built
+  in only because the pinned `libzb_ed.a` (`nwk_join.o`) reads
+  `PRE_PARENT_FIRST_WHEN_REJOIN`; the build log records `ADAPTIVE_PARENT`.
+  It does not avoid that parent: the SDK then takes the strongest candidate,
+  which may be the same router. Repeated failures inside one outage count
+  as one loss.
+- Dimming: 40 ms interpolation, fractional Move rates, replace and Stop
+  advance to "now" first, Stop reports the frozen level, exact duplicates of
+  the last 8 Level commands within 350 ms are dropped (Stop and direction
+  changes never).
+- Reporting: the SDK table is restored through pinned patch P8, which rejects
+  failed reads, counts above 8, a profile other than Home Automation, bad
+  intervals, duplicates, unknown or non-reportable attributes; a bad table
+  starts clean. Defaults (OnOff 0/600 s, Level 1/600 s/1) fill only missing
+  entries and live in RAM; only a coordinator's Configure Reporting is saved.
+  Serviced once a second; after every (re)join the current state is
+  reported again, since reports fired while unjoined are lost.
+
+Bench phases for it: `link`, `link-soak`, `reporting`, `dimming` and
+`comparison` in `tools/glsd301p_bench.py`. Installing it needs a separate
+owner approval for the exact artifact: the OTA from the PR-head CI run, named
+by commit SHA. The dateCode follows the commit date, so a rebased or squashed
+commit builds different bytes and needs its own CI artifact.
+
+Upgrade index: as for ED-009, one entry with min/max fileVersion = the
+installed ED-009 `0x7F0A0001` and no hardwareVersion keys (the Telink query
+carries none). `glsd301p_final_preflight.py` models only the stock-to-custom
+conversion and does not apply to this upgrade; plan it with
+`glsd301p_release_plan.py --upgrade-from-ed009` (no preflight, the ED-009
+rollback below is required).
+
+Rollback: the ED-009 OTA above (SHA-256 `d93ed2f8…3e3fd9`; the CI artifact has
+expired, a private copy was re-hashed on 2026-12-14 and matches). ED-009 →
+ED-010 → ED-009 is a downgrade by file version; the pinned OTA client accepts
+any different file version (the WWAH downgrade lock is not built), but the
+Zigbee2MQTT index must offer the lower version explicitly. Check that offer
+read-only before installing ED-010. `glsd301p_release_plan.py --rollback-image
+--rollback-url` plans it as a `/downgrade` request bound to the pinned SHA-256,
+SHA-512 and header version; it needs a reachable device. Baseline the ED-009 unit with the bench
+(`baseline`, `soak`) first so `comparison` has evidence to compare.
+
 The sections below are historical: they describe the earlier PR #6 candidate.
 
 ## Independent End Device candidate

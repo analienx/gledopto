@@ -7,6 +7,11 @@ traffic for the rest of your mesh. You install it over the air from Zigbee2MQTT.
 Current release: **`GLSD-ED-009`** (file version `0x7F0A0001`). It has been in daily use on a
 real dimmer since 2026-11-14.
 
+Next candidate: **`GLSD-ED-010`** (file version `0x7F0B0001`), in review and not installed
+anywhere. It adds a 60 s keepalive, adaptive rejoin parent, 40 ms dimming steps,
+validated reporting restore and a read-only link snapshot on Basic `0xFF12`
+(decode with `tools/glsd301p_link_decode.py`). See `devices/gl-sd-301p/README.md`.
+
 ## Features
 
 - Zigbee End Device that stays awake (RX on when idle). No routing and no child devices.

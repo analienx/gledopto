@@ -18,10 +18,11 @@ import tempfile
 import uuid
 from urllib.parse import urlparse
 from glsd301p_health_decode import decode_health_snapshot
+from glsd301p_link_decode import decode_link_snapshot
 
 TARGET = "0xa4c13850cfcdb3a4"
-BUILD = "GLSD-ED-009"
-VERSION = 0x7F0A0001
+BUILD = "GLSD-ED-010"
+VERSION = 0x7F0B0001
 ROOT = Path(__file__).resolve().parents[1]
 OTA_NAMES = {0: "upgradeServerId", 2: "currentFileVersion", 6: "imageUpgradeStatus"}
 STARTUP_CASES={'on':(1,False),'off':(0,True),'toggle':(2,True),
@@ -60,7 +61,7 @@ def validate_profile(p: dict) -> None:
     if p.get("endpoint") != 11 or p.get("role") != "EndDevice":
         raise ValueError("profile must specify endpoint 11 and EndDevice")
     version=p.get('file_version')
-    known={'GLSD-ED-008':0x7F090001,'GLSD-ED-009':0x7F0A0001}
+    known={'GLSD-ED-008':0x7F090001,'GLSD-ED-009':0x7F0A0001,'GLSD-ED-010':0x7F0B0001}
     if type(version) is not int or not 0<version<=0xffffffff or (build in known and version!=known[build]):
         raise ValueError("profile must pin the matching file_version")
     if not isinstance(p.get("mqtt_config"), str):
@@ -125,6 +126,9 @@ class Journal:
         if int(self.expected_build[-3:])>=9:
             required += [('post-ota','converter',None),('post-ota','supply',None)]
             required += [('startup',name,'after') for name in STARTUP_CASES]
+        if int(self.expected_build[-3:])>=10:
+            required += [('link','link',None),('link-soak','summary',None),
+                         ('reporting','spontaneous',None),('dimming','window','after')]
         cases = []
         for phase, case, stage in required:
             event = latest.get((phase, case, stage))
@@ -461,6 +465,156 @@ def supply_case(conn, journal, phase, case):
     return result
 
 
+LINK_ATTR = 0xff12
+LINK_SOAK_INTERVAL_S = 300
+KEEPALIVE_MAX_ACK_AGE_MS = 130000  # 60 s cadence, one missed poll, 10 s confirm
+REPORT_WINDOW_S = 601          # firmware default max interval 600 s + 1 s
+MAX_CMD_TO_OUTPUT_MS = 80      # plan 5.5: first output after accepted command
+MAX_INTERP_GAP_MS = 100        # plan 5.5: longest active interpolation gap
+
+
+def snapshot_bytes(raw, size):
+    """Z2M renders octet strings as a Buffer object, a byte dict or a list."""
+    if isinstance(raw, dict) and "data" in raw:
+        return bytes(raw["data"])
+    if isinstance(raw, dict):
+        if len(raw) != size:
+            raise ValueError("byte object has unexpected keys")
+        return bytes(raw[str(i)] for i in range(size))
+    return bytes(raw)
+
+
+def link_case(conn, journal, phase, case, **details):
+    """Basic:0xFF12 is read alone: together with 0xFF10 it exceeds one frame."""
+    print(f"[{utc()}] {phase} / {case}: reading link", flush=True)
+    result = conn.read("genBasic", [LINK_ATTR])
+    if result.get("status") == "PASS":
+        try:
+            link = decode_link_snapshot(snapshot_bytes(result["response"][str(LINK_ATTR)], 64))
+            result["link"] = link
+            flags = link["flags"]
+            if not (flags["joined"] and flags["rx_on_idle"] and flags["parent_valid"]):
+                result.update(status="FAIL", reason="not joined with RX-on-idle and a valid parent")
+            elif not (flags["keepalive_verified"] and link["keepalive_ack_age_ms"] is not None
+                      and link["keepalive_ack_age_ms"] <= KEEPALIVE_MAX_ACK_AGE_MS):
+                result.update(status="FAIL", reason="no parent-acknowledged keepalive poll in the last 130 s")
+            elif link["report_restore_failures"]:
+                result.update(status="FAIL", reason="reporting table restore failed since boot")
+        except (KeyError, TypeError, ValueError) as exc:
+            result.update(status="FAIL", reason=f"cannot decode link: {exc}")
+    result.update(details)
+    record(journal, phase, case, result)
+    return result
+
+
+def percentile(values, q):
+    ordered = sorted(values)
+    return ordered[round(q * (len(ordered) - 1))] if ordered else None
+
+
+def link_summary(results):
+    """Sanitized time-series summary; counters are RAM-only, so a reset voids deltas."""
+    links = [r["link"] for r in results if r.get("status") == "PASS" and "link" in r]
+    elapsed = [r["elapsed_seconds"] for r in results if isinstance(r.get("elapsed_seconds"), (int, float))]
+    resets = sum(b["uptime_ms"] < a["uptime_ms"] for a, b in zip(links, links[1:]))
+    delta = (lambda k: links[-1][k] - links[0][k]) if links and not resets else (lambda k: None)
+    return {"reads": len(results),
+            "read_success_rate": round(len(links) / len(results), 3) if results else 0.0,
+            "latency_s_p50": percentile(elapsed, .5), "latency_s_p95": percentile(elapsed, .95),
+            "parent_changes": delta("parent_changes"), "loss_episodes": delta("loss_episodes"),
+            "same_parent_rejoins": delta("same_parent_rejoins"),
+            "keepalive_failures": delta("keepalive_failures"), "resets": resets,
+            "max_recovery_ms": links[-1]["max_recovery_ms"] if links else None}
+
+
+def link_soak(conn, journal, minutes):
+    results = [link_case(conn, journal, "link-soak", "start")]
+    for n in range(1, max(1, minutes * 60 // LINK_SOAK_INTERVAL_S) + 1):
+        print(f"Waiting {LINK_SOAK_INTERVAL_S}s for link sample {n}", flush=True)
+        time.sleep(LINK_SOAK_INTERVAL_S)
+        results.append(link_case(conn, journal, "link-soak", f"sample-{n}"))
+    summary = link_summary(results)
+    valid = sum(r.get("status") == "PASS" for r in results)
+    reason = ("fewer than two valid link snapshots" if valid < 2 else
+              f"{len(results) - valid} of {len(results)} link reads failed" if valid < len(results) else
+              "device reset during soak" if summary["resets"] else
+              "parent loss during soak" if summary["loss_episodes"] else "")
+    journal.put("link-soak", "summary", "FAIL" if reason else "PASS", summary=summary,
+                reason=reason or f"{minutes} min without reset or parent loss")
+    return not reason
+
+
+def wait_spontaneous(conn, window_s):
+    """First non-retained target message that is not a bench read response."""
+    conn.drain()
+    start = time.monotonic()
+    while time.monotonic() - start < window_s:
+        try:
+            topic, value, retained = conn.events.get(timeout=max(0.01, window_s - (time.monotonic() - start)))
+        except queue.Empty:
+            break
+        if (topic == conn.target_topic and not retained and isinstance(value, dict)
+                and not any(k.startswith("bench_read_") for k in value)
+                and ("brightness" in value or "state" in value)):
+            return {"status": "PASS", "elapsed_seconds": round(time.monotonic() - start, 3),
+                    "state": value.get("state"), "brightness": value.get("brightness")}
+    return {"status": "FAIL", "reason": f"no spontaneous OnOff/Level report within {window_s}s"}
+
+
+def dimming_verdict(before, after):
+    if after["uptime_ms"] <= before["uptime_ms"]:
+        return "device reset during the dimming window", {}
+    keys = ("move", "step", "move_to_level", "stop", "dup_suppressed")
+    delta = {k: after["level"][k] - before["level"][k] for k in keys}
+    if not any(delta[k] for k in keys[:4]):
+        return "no Level command reached the firmware", delta
+    # The firmware keeps since-boot maxima: only a rise belongs to this window.
+    for name, limit, label in (("max_cmd_to_output_ms", MAX_CMD_TO_OUTPUT_MS, "command-to-output"),
+                               ("max_interp_gap_ms", MAX_INTERP_GAP_MS, "interpolation gap")):
+        was, now = before["level"][name], after["level"][name]
+        if now > was and now > limit:
+            return f"{label} {now} ms exceeds {limit} ms", delta
+        if now == was and was > limit:
+            return f"inconclusive: {label} maximum {was} ms predates the window", delta
+    return "", delta
+
+
+def evidence_summary(events):
+    """Sanitized: rates, latency percentiles and recovery counters, no payloads."""
+    reads = [e for e in events if "request" in e]
+    ok = [e for e in reads if e.get("status") == "PASS"]
+    elapsed = [e["elapsed_seconds"] for e in reads if isinstance(e.get("elapsed_seconds"), (int, float))]
+    health = [e["health"] for e in events if isinstance(e.get("health"), dict)]
+    soak = [e["summary"] for e in events if e.get("phase") == "link-soak" and e.get("case") == "summary"]
+    return {"reads": len(reads), "read_success_rate": round(len(ok) / len(reads), 3) if reads else None,
+            "latency_s_p50": percentile(elapsed, .5), "latency_s_p95": percentile(elapsed, .95),
+            "health_parent_losses": health[-1]["parent_losses"] - health[0]["parent_losses"] if len(health) > 1 else None,
+            "health_rejoin_successes": health[-1]["rejoin_successes"] - health[0]["rejoin_successes"] if len(health) > 1 else None,
+            "link_soak": soak[-1] if soak else None}
+
+
+def load_events(directory: Path):
+    path = directory / "events.jsonl"
+    events = []
+    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    return events
+
+
+def comparison(journal, other: Path):
+    binding = lambda d: json.loads((d / "profile-binding.json").read_text()).get("build")
+    result = {"generated_at": utc(),
+              "baseline": {"build": binding(other), **evidence_summary(load_events(other))},
+              "candidate": {"build": binding(journal.directory), **evidence_summary(load_events(journal.directory))}}
+    output = journal.directory / "comparison.json"
+    output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    print(f"Comparison: {output}", flush=True)
+    return result
+
+
 def converter_ready(devices, build):
     rows=[d for d in (devices or []) if d.get('ieee_address')==TARGET]
     if len(rows)!=1:return False,'pinned IEEE missing or duplicated in bridge devices'
@@ -634,11 +788,15 @@ def main():
     parser.add_argument("--profile", required=True)
     parser.add_argument("--workdir", required=True)
     parser.add_argument("--phase", required=True,
-                        choices=("guided", "baseline", "attributes", "ota", "power-cycle", "soak", "post-ota", "startup", "report"))
+                        choices=("guided", "baseline", "attributes", "ota", "power-cycle", "soak", "post-ota", "startup", "report",
+                                 "link", "link-soak", "reporting", "dimming", "comparison"))
     parser.add_argument("--cycle", type=int, choices=(1, 2, 3))
     parser.add_argument("--stage", choices=("before", "after"))
     parser.add_argument("--skip-soak", action="store_true", help="guided mode: leave the soak unverified")
     parser.add_argument('--startup-case',choices=tuple(STARTUP_CASES))
+    parser.add_argument("--minutes", type=int, default=120, help="link-soak duration")
+    parser.add_argument("--report-window", type=int, default=REPORT_WINDOW_S, help="reporting: seconds to wait")
+    parser.add_argument("--compare-workdir", help="comparison: ED-009 baseline workdir")
     args = parser.parse_args()
     profile = json.loads(outside_repo(args.profile).read_text(encoding="utf-8-sig"))
     validate_profile(profile)
@@ -648,6 +806,13 @@ def main():
     if args.phase == "report":
         j.report()
         return 0
+    if args.phase == "comparison":
+        if not args.compare_workdir:
+            parser.error("comparison requires --compare-workdir")
+        comparison(j, outside_repo(args.compare_workdir))
+        return 0
+    if args.phase in ("link", "link-soak", "reporting", "dimming") and int(j.expected_build[-3:]) < 10:
+        parser.error("link diagnostics (Basic 0xFF12) need GLSD-ED-010 or newer")
     lock = TargetLock()
     conn = Connection(profile)
     try:
@@ -655,6 +820,35 @@ def main():
             read_case(conn, j, args.phase, "build", "genBasic", ["swBuildId"])
             read_case(conn, j, args.phase, "version", "genOta", ['currentFileVersion'],1)
             health_case(conn, j, args.phase, "health")
+        elif args.phase == "link":
+            read_case(conn, j, args.phase, "build", "genBasic", ["swBuildId"])
+            link_case(conn, j, args.phase, "link")
+        elif args.phase == "link-soak":
+            link_soak(conn, j, args.minutes)
+        elif args.phase == "reporting":
+            link = link_case(conn, j, args.phase, "link")
+            if link.get("status") == "PASS" and not link["link"]["flags"]["reporting_init"]:
+                j.put(args.phase, "spontaneous", "FAIL", reason="reporting table not initialised")
+            elif link.get("status") == "PASS":
+                print(f"Change brightness with the wall control, or wait up to {args.report_window}s for a periodic report", flush=True)
+                record(j, args.phase, "spontaneous", wait_spontaneous(conn, args.report_window))
+        elif args.phase == "dimming":
+            if not args.stage:
+                parser.error("dimming requires --stage before|after around a manual dimming session")
+            now = link_case(conn, j, args.phase, "window-" + args.stage)
+            if args.stage == "before":
+                j.put(args.phase, "window", now["status"], stage="before", link=now.get("link"))
+            else:
+                before = next((e for e in reversed(load_events(j.directory)) if e.get("phase") == "dimming"
+                               and e.get("case") == "window" and e.get("stage") == "before" and e.get("status") == "PASS"), None)
+                if before is None or now.get("status") != "PASS":
+                    j.put(args.phase, "window", "UNVERIFIED", stage="after", reason="no passing before/after link snapshots")
+                else:
+                    reason, delta = dimming_verdict(before["link"], now["link"])
+                    j.put(args.phase, "window", "FAIL" if reason else "PASS", stage="after", delta=delta,
+                          max_cmd_to_output_ms=now["link"]["level"]["max_cmd_to_output_ms"],
+                          max_interp_gap_ms=now["link"]["level"]["max_interp_gap_ms"],
+                          reason=reason or "commands reached the firmware within latency and cadence limits")
         elif args.phase == 'post-ota':
             post_ota(conn,j)
         elif args.phase == 'startup':

@@ -48,6 +48,27 @@ uint8_t glsd301p_zcl_level_command(glsd301p_zcl_ctx_t *ctx,
                                   uint8_t cmd_id,
                                   void *payload);
 
+/*
+ * ED-010 source of an incoming Level command (zclIncomingAddrInfo_t
+ * srcAddr/srcEp/seqNum). With a source, an exact repeat of an accepted
+ * motion command (same source, endpoint, command id, sequence number and
+ * normalized payload) inside GLSD301P_LEVEL_DEDUP_MS is acknowledged
+ * without restarting the transition. Stop and anything that differs,
+ * including a direction change, always run. A NULL source disables the
+ * duplicate check; glsd301p_zcl_level_command() passes NULL.
+ */
+typedef struct {
+    uint16_t src_addr;
+    uint8_t src_ep;
+    uint8_t tsn;
+} glsd301p_zcl_src_t;
+
+uint8_t glsd301p_zcl_level_command_from(glsd301p_zcl_ctx_t *ctx,
+                                       const glsd301p_zcl_src_t *src,
+                                       uint8_t dst_ep,
+                                       uint8_t cmd_id,
+                                       void *payload);
+
 #ifdef __cplusplus
 }
 #endif

@@ -34,7 +34,8 @@ typedef int (*glsd301p_timer_cb_t)(void *data);
  */
 
 #define GLSD301P_TIMER_IO_MS 1u
-#define GLSD301P_TIMER_LEVEL_MS 100u
+/* ED-010: 40 ms Level cadence (25 Hz) for smooth dimming. */
+#define GLSD301P_TIMER_LEVEL_MS 40u
 #define GLSD301P_TIMER_HEALTH_MS 1000u
 #define GLSD301P_TIMER_RETRY_MS 5000u
 

@@ -117,7 +117,9 @@ static void test_pool_exhaustion_returns_null(void)
     assert(glsd301p_timer_level_registered());
     pump_ms(250u);
     assert(g_io_fires == 250u);
-    assert(g_level_fires == 2u);
+    /* ED-010 interpolation cadence: 40 ms, fires at 40..240 ms. */
+    assert(GLSD301P_TIMER_LEVEL_MS == 40u);
+    assert(g_level_fires == 6u);
     assert(glsd301p_timebase_now_ms() == 250u);
 
     /* A duplicate start faults without disturbing the live registration. */
@@ -136,7 +138,7 @@ static void test_pool_exhaustion_returns_null(void)
     assert(ev_timer_enough());
     pump_ms(10u);
     assert(g_io_fires == 270u);
-    assert(g_level_fires == 2u);
+    assert(g_level_fires == 6u);
 
     glsd301p_timer_io_stop();
     glsd301p_timer_level_stop();
@@ -162,7 +164,7 @@ static void test_stop_is_idempotent_and_restart_clean(void)
     /* Restart after stop works exactly once per period. */
     assert(glsd301p_timer_level_start(level_counter_cb, NULL));
     pump_ms(200u);
-    assert(g_level_fires == 2u);
+    assert(g_level_fires == 200u / GLSD301P_TIMER_LEVEL_MS);
     glsd301p_timer_level_stop();
     assert(glsd301p_timer_reg_faults() == 0u);
 }

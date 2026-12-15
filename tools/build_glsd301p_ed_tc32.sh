@@ -24,7 +24,10 @@ APP_SLOT_SIZE=0x34000
 BANK_B_BASE=0x40000
 BANK_B_SLOT_END=0x74000
 MAC_REGION_START=0x76000
-FILE_VERSION=0x7F0A0001
+FILE_VERSION=0x7F0B0001
+# Basic dateCode = UTC date of the exact commit built (deterministic per SHA).
+DATE_CODE="$(TZ=UTC0 git -C "$ROOT" show -s --format=%cd --date=format-local:%Y%m%d HEAD)"
+[[ "$DATE_CODE" =~ ^20[0-9]{6}$ ]] || { echo 'ERROR: cannot derive dateCode from the commit date' >&2; exit 2; }
 
 [[ -f "$SDK/platform/boot/8258/boot_8258.link" ]] || { echo 'ERROR: pinned TLSR8258 SDK fixture incomplete' >&2; exit 2; }
 [[ -f "$SDK/zigbee/lib/tc32/libzb_ed.a" ]] || { echo 'ERROR: libzb_ed.a missing' >&2; exit 2; }
@@ -41,8 +44,25 @@ defs=(
   -DROUTER=0
   -DCOORDINATOR=0
   -DMCU_STARTUP_8258=1
+  "-DGLSD301P_DATE_CODE_CHARS=$(sed "s/./'&',/g; s/,\$//" <<<"$DATE_CODE")"
 )
 telink_first=(-D_SIZE_T -D_SIZE_T_ -D__SIZE_T -D__SIZE_T__)
+
+# ED-010 adaptive rejoin parent: usable only if the pinned ED stack archive
+# itself reads PRE_PARENT_FIRST_WHEN_REJOIN (an undefined reference from a
+# NWK/rejoin object). Otherwise the feature is compiled out and recorded as
+# unavailable; the build does not fail on it.
+pre_parent_objs="$("$TC32_NM" -A "$SDK/zigbee/lib/tc32/libzb_ed.a" 2>/dev/null \
+  | awk '$NF == "PRE_PARENT_FIRST_WHEN_REJOIN" && $(NF-1) == "U" {print $1}' \
+  | sed 's/:$//' | sort -u | tr '\n' ' ')"
+if printf '%s' "$pre_parent_objs" | grep -Eiq '(nwk|rejoin)[^ ]*\.o'; then
+  adaptive_parent=AVAILABLE
+  defs+=(-DGLSD301P_ADAPTIVE_PARENT=1)
+else
+  adaptive_parent=UNAVAILABLE
+  defs+=(-DGLSD301P_ADAPTIVE_PARENT=0)
+fi
+echo "ADAPTIVE_PARENT=$adaptive_parent consumers=[${pre_parent_objs% }]"
 cflags=(-O2 -ffunction-sections -fdata-sections -fshort-enums -finline-small-functions -std=gnu99 -funsigned-char -fshort-wchar -fms-extensions -fpack-struct -nostartfiles -nostdlib)
 asflags=(-fomit-frame-pointer -fshort-enums -fdata-sections -ffunction-sections)
 
@@ -127,6 +147,9 @@ app_sources=(
   "$CORE/glsd301p_health.c"
   "$CORE/glsd301p_stack_nv.c"
   "$CORE/glsd301p_startup.c"
+  "$CORE/glsd301p_link_manager.c"
+  "$CORE/glsd301p_link_diagnostics.c"
+  "$CORE/glsd301p_reporting.c"
   "$TARGET/glsd301p_telink_inert_glue.c"
   "$TARGET/glsd301p_telink_link_sentinels.c"
   "$TARGET/glsd301p_telink_target.c"
@@ -198,9 +221,39 @@ fi
 grep -q 'glsd301p_zcl_onoff_command' "$TARGET/glsd301p_telink_target.c" || {
   echo 'ERROR: OnOff callback is not delegated to shared command policy' >&2; exit 1;
 }
-grep -q 'glsd301p_zcl_level_command' "$TARGET/glsd301p_telink_target.c" || {
-  echo 'ERROR: Level callback is not delegated to shared command policy' >&2; exit 1;
+grep -q 'glsd301p_zcl_level_command_from(&g_zcl_ctx, &src' "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: Level callback is not delegated (with source identity) to shared command policy' >&2; exit 1;
 }
+# ED-010 link/reporting wiring: 0xFF12 is a read-only RAM attribute; the
+# keepalive sends explicit NLME-SYNC polls from the owned 1 s tick (the
+# pinned SDK refuses zb_setPollRate on an RX-on build, so it must never
+# come back); the
+# report engine is serviced from that tick only (never per Level tick);
+# reporting restores through SDK patch P8 after zcl_register.
+grep -q 'GLSD301P_LINK_DIAG_ATTR_ID, ZCL_DATA_TYPE_OCTET_STR, ACCESS_CONTROL_READ, g_basic_link' "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: Basic:0xFF12 must be a read-only octet string' >&2; exit 1;
+}
+[[ "$(grep -c 'zb_endDeviceSyncReq(' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
+  echo 'ERROR: target must contain exactly one keepalive poll site' >&2; exit 1;
+}
+if grep -rq 'zb_setPollRate\|zb_getPollRate' "$TARGET" "$CORE"; then
+  echo 'ERROR: zb_setPollRate always fails on an RX-on End Device (ZDO_NOT_SUPPORTED)' >&2; exit 1
+fi
+grep -q 'glsd_sync_cnf_cb,' "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: keepalive NLME-SYNC confirm handler is not registered' >&2; exit 1;
+}
+[[ "$(grep -c 'report_handler()' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
+  echo 'ERROR: report engine must be serviced from exactly one site' >&2; exit 1;
+}
+if grep -q 'report_handler\|zb_endDeviceSyncReq' "$CORE/glsd301p_control.c" "$CORE/glsd301p_timer_events.c"; then
+  echo 'ERROR: reporting/poll control reached the Level/IO path' >&2; exit 1
+fi
+awk '/zcl_register\(GLSD301P_ENDPOINT/{r=NR} /glsd_reporting_init\(\);/{if (r && NR>r) ok=1} END{exit !ok}' "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: reporting must be initialised after zcl_register' >&2; exit 1;
+}
+if grep -rq 'REJOIN_INSECURITY\|zb_rejoinSecModeSet' "$TARGET" "$CORE"; then
+  echo 'ERROR: firmware must never select unsecured rejoin (SDK default kept)' >&2; exit 1
+fi
 [[ "$(grep -co 'zb_rejoinReqWithBackOff' "$TARGET/glsd301p_telink_target.c")" -eq 1 ]] || {
   echo 'ERROR: target must contain exactly one rejoin start site' >&2; exit 1;
 }
@@ -241,7 +294,7 @@ grep -q 'TRANSPORT_NETWORK_KEY_WAIT_TIME = GLSD301P_NETWORK_KEY_WAIT_MS;' "$TARG
 }
 
 # M5: RAM-only v2 health snapshot on Basic:0xFF10, read-only, refreshed by
-# the owned 1 s event; development identity GLSD-ED-008 / 0x7F090001.
+# the owned 1 s event.
 grep -q 'GLSD301P_HEALTH_ATTR_ID, ZCL_DATA_TYPE_OCTET_STR, ACCESS_CONTROL_READ, g_basic_health' \
   "$TARGET/glsd301p_telink_target.c" || {
   echo 'ERROR: Basic:0xFF10 health attribute entry missing or not read-only' >&2; exit 1;
@@ -271,23 +324,23 @@ grep -q 'glsd301p_health_note_bdb_status' "$TARGET/glsd301p_telink_target.c" || 
 if grep -q 'nv_\|zcl_nv\|reportAttr\|zcl_report' "$CORE/glsd301p_health.c"; then
   echo 'ERROR: health snapshot must not touch NVM or reporting' >&2; exit 1;
 fi
-grep -q '#define FILE_VERSION[[:space:]]*0x7F0A0001' "$TARGET/version_cfg.h" || {
-  echo 'ERROR: FILE_VERSION must be the allocated 0x7F0A0001' >&2; exit 1;
+grep -q '#define FILE_VERSION[[:space:]]*0x7F0B0001' "$TARGET/version_cfg.h" || {
+  echo 'ERROR: FILE_VERSION must be the allocated 0x7F0B0001' >&2; exit 1;
 }
-grep -q '#define APP_BUILD[[:space:]]*0x0A' "$TARGET/version_cfg.h" || {
-  echo 'ERROR: APP_BUILD must be the allocated 0A' >&2; exit 1;
+grep -q '#define APP_BUILD[[:space:]]*0x0B' "$TARGET/version_cfg.h" || {
+  echo 'ERROR: APP_BUILD must be the allocated 0B' >&2; exit 1;
 }
 # The over-the-air Basic identity must match the declared DEV_IDENTITY.
-grep -Fq "g_basic_sw_build_id[] = {11,'G','L','S','D','-','E','D','-','0','0','9'};"   "$TARGET/glsd301p_telink_target.c" || {
-  echo 'ERROR: Basic swBuildId must report GLSD-ED-009' >&2; exit 1;
+grep -Fq "g_basic_sw_build_id[] = {11,'G','L','S','D','-','E','D','-','0','1','0'};"   "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: Basic swBuildId must report GLSD-ED-010' >&2; exit 1;
 }
-grep -Fq "g_basic_date_code[] = {8,'2','0','2','6','1','1','1','3'};"   "$TARGET/glsd301p_telink_target.c" || {
-  echo 'ERROR: Basic dateCode must report 20261113' >&2; exit 1;
+grep -Fq "g_basic_date_code[] = {8,GLSD301P_DATE_CODE_CHARS};"   "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: Basic dateCode must come from the build commit date' >&2; exit 1;
 }
-grep -Fq "g_basic_app_version = 0x0Au;" "$TARGET/glsd301p_telink_target.c" || {
-  echo 'ERROR: Basic appVersion must report APP_BUILD 0x0A' >&2; exit 1;
+grep -Fq "g_basic_app_version = 0x0Bu;" "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: Basic appVersion must report APP_BUILD 0x0B' >&2; exit 1;
 }
-[[ "$FILE_VERSION" == '0x7F0A0001' ]] || {
+[[ "$FILE_VERSION" == '0x7F0B0001' ]] || {
   echo 'ERROR: build FILE_VERSION drifted from allocated identity' >&2; exit 1;
 }
 
@@ -508,9 +561,11 @@ fi
 zclcmd_obj="$DIR/obj/app/glsd301p_zcl_commands.o"
 rejoin_obj="$DIR/obj/app/glsd301p_rejoin.o"
 adapter_obj="$DIR/obj/app/glsd301p_bdb_adapter.o"
-"$TC32_NM" -u "$app_obj" | grep -E ' U glsd301p_zcl_(onoff|level)_command$' >/dev/null || {
-  echo 'ERROR: target is not wired through shared ZCL command policy' >&2; exit 1;
-}
+for sym in glsd301p_zcl_onoff_command glsd301p_zcl_level_command_from; do
+  "$TC32_NM" -u "$app_obj" | grep -E " U $sym\$" >/dev/null || {
+    echo "ERROR: target is not wired through shared ZCL command policy ($sym)" >&2; exit 1;
+  }
+done
 "$TC32_NM" -u "$app_obj" | grep -E ' U glsd301p_bdb_handle_event$' >/dev/null || {
   echo 'ERROR: target is not wired through the shared BDB adapter' >&2; exit 1;
 }
@@ -628,7 +683,16 @@ for sym in \
   glsd301p_timer_io_start \
   glsd301p_timer_retry_start_oneshot \
   glsd301p_zcl_onoff_command \
-  glsd301p_zcl_level_command \
+  glsd301p_zcl_level_command_from \
+  glsd301p_link_tick \
+  glsd301p_link_note_poll_sent \
+  glsd301p_link_note_poll_confirm \
+  zb_endDeviceSyncReq \
+  glsd301p_link_diag_encode \
+  glsd301p_reporting_table_valid \
+  glsd301p_report_restore_accept \
+  zcl_reportingTabInit \
+  report_handler \
   glsd301p_rejoin_init \
   glsd301p_health_snapshot \
   glsd301p_timer_health_start \
@@ -639,6 +703,9 @@ for sym in \
     exit 1
   }
 done
+if "$TC32_NM" "$elf" | grep -Eq ' [Tt] zb_setPollRate$'; then
+  echo 'ERROR: zb_setPollRate linked; it always fails on an RX-on End Device' >&2; exit 1
+fi
 echo 'REACHABLE_TARGET_RUNTIME_CHAIN=PASS'
 
 if grep -q 'libzb_router' "$map"; then
@@ -698,7 +765,12 @@ PY
   echo OTA_CLIENT_QUERY=AFTER_JOIN_AND_FAILED_TRANSFER_43200S_SDK_P7_NO_STUCK_DOWNLOAD
   echo HEALTH_SNAPSHOT=RAM_V2_48B_BASIC_0xFF10_READONLY_1S_OWNED
   echo SUPPLY_SNAPSHOT=RAM_V1_10B_BASIC_0xFF11_READONLY_BOOT_AND_SAVE_SAMPLES
-  echo DEV_IDENTITY=GLSD-ED-009_APP_BUILD_0A_FILE_VERSION_0x7F0A0001_DATE_20261113
+  echo LINK_SNAPSHOT=RAM_V1_64B_BASIC_0xFF12_READONLY_1S_OWNED
+  echo KEEPALIVE=NLME_SYNC_POLL_60S_CONFIRM_10S_RETRY_5_15_60S_SUSPEND_REJOIN_OTA_NO_POLL_RATE
+  echo "ADAPTIVE_PARENT=$adaptive_parent"
+  echo REPORTING=SDK_TABLE_8_P8_VALIDATED_RESTORE_DEFAULTS_MISSING_ONLY_ONOFF_0_600_LEVEL_1_600_1_SERVICE_1S
+  echo LEVEL_TICK=40MS_ADVANCE_TO_NOW_DEDUP_8_350MS
+  echo "DEV_IDENTITY=GLSD-ED-010_APP_BUILD_0B_FILE_VERSION_0x7F0B0001_DATE_$DATE_CODE"
   python3 - "$DIR/sdk-patches.json" <<'PY'
 import json, sys
 report = json.load(open(sys.argv[1]))

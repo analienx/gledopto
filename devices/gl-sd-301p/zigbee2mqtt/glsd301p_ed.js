@@ -22,6 +22,10 @@
  *   - Identify Trigger Effect is rejected, so no effect control is exposed;
  *   - Basic:0xFF10 is a read-only 48-byte health snapshot (decode with
  *     tools/glsd301p_health_decode.py); it is never reported.
+ *   - ED-010 adds Basic:0xFF12, a read-only 64-byte link/dimming snapshot
+ *     (tools/glsd301p_link_decode.py). It is read on demand only (bench or a
+ *     manual MQTT read, never together with 0xFF10); this converter neither
+ *     polls nor exposes it, so it adds no MQTT traffic or HA entity.
  */
 const {light, identify} = require("zigbee-herdsman-converters/lib/modernExtend");
 

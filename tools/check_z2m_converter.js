@@ -39,7 +39,11 @@ function zclString(source, name) {
     const model = zclString(target, "g_basic_model_id");
     const vendor = zclString(target, "g_basic_mfr_name");
 
-    const def = require(path.join(root, "devices/gl-sd-301p/zigbee2mqtt/glsd301p_ed.js"));
+    const converterPath = path.join(root, "devices/gl-sd-301p/zigbee2mqtt/glsd301p_ed.js");
+    // 0xFF12 stays an on-demand diagnostic read: no polling, no entity.
+    if (/0xff12|65298|0xFF12/.test(fs.readFileSync(converterPath, "utf8").replace(/\/\*[\s\S]*?\*\//g, "")))
+        fail("converter must not read or expose Basic 0xFF12");
+    const def = require(converterPath);
     const build = zclString(target, "g_basic_sw_build_id");
     if (!def.zigbeeModel.includes(model))fail("converter does not match firmware model");
     if (def.vendor !== vendor) fail(`converter vendor ${def.vendor} != firmware manufacturerName ${vendor}`);
@@ -81,8 +85,8 @@ function zclString(source, name) {
     if (oldExposes.some(e => e.name === "power_on_behavior"))
         fail("ED-008 must not expose unsupported startup control");
     const foundExposes = typeof found.exposes === "function" ? found.exposes({softwareBuildID:build}, {}) : found.exposes;
-    if (!foundExposes.some(e => e.name === "power_on_behavior")) fail("ED-009 fingerprint did not win");
-    for (const [buildID,expected] of [["GLSD-ED-010",true],["GLSD-ED-099",true],
+    if (!foundExposes.some(e => e.name === "power_on_behavior")) fail(build + " fingerprint did not win");
+    for (const [buildID,expected] of [["GLSD-ED-009",true],["GLSD-ED-010",true],["GLSD-ED-099",true],
         ["GLSD-ED-100",true],["GLSD-ED-999",true],["GLSD-ED-007",false],
         ["GLSD-ED-008",false],["GLSD-ED-009-extra",false],["garbage",false]]) {
         const resolved=await zhc.findByDevice({modelID:model,manufacturerName:vendor,

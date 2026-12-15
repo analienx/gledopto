@@ -79,6 +79,9 @@ static void glsd301p_control_boot_failed(void *p,uint32_t t){ready=false;}
 #define glsd301p_health_init(...) ((void)0)
 #define glsd_health_snapshot_now(...) ((void)0)
 #define glsd_ensure_maintenance_timer() ((void)0)
+#define glsd_reporting_init() ((void)0)
+#define glsd301p_link_init(...) ((void)0)
+#define glsd_link_snapshot_now(...) ((void)0)
 #define bdb_init(...) (++bdb_inits, 0)
 /* TARGET_BODIES */
 static bool seed(const uint8_t *r,void *ctx){memcpy(stored,r,sizeof(stored));return true;}

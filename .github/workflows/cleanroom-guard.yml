@@ -62,6 +62,7 @@ jobs:
             "$sdk/proj/common/macro_trick.h" build/orig-sdk/proj/common/
           cp tests/host/tl_common.h build/orig-sdk/proj/tl_common.h
           cp "$sdk/zigbee/zcl/zcl.c" "$sdk/zigbee/zcl/zcl_reporting.c" \
+            "$sdk/zigbee/zcl/zcl_nv.c" \
             "$sdk/zigbee/zcl/zcl.h" "$sdk/zigbee/zcl/zcl_const.h" \
             "$sdk/zigbee/zcl/zcl_config.h" build/orig-sdk/zigbee/zcl/
           # zcl.c includes "ota.h" (real path zigbee/ota/ota.h); co-locate
@@ -89,7 +90,8 @@ jobs:
           (cd telink-sdk/tl_zigbee_sdk && sha256sum \
             proj/os/ev_buffer.c proj/os/ev_timer.c proj/os/ev_rtc.c \
             proj/common/mempool.c zigbee/zcl/zcl.c \
-            zigbee/zcl/zcl_reporting.c zigbee/zcl/general/zcl_basic.c \
+            zigbee/zcl/zcl_reporting.c zigbee/zcl/zcl_nv.c \
+            zigbee/zcl/general/zcl_basic.c \
             zigbee/zcl/general/zcl_identify.c zigbee/zcl/general/zcl_group.c \
             zigbee/zcl/general/zcl_level.c zigbee/zcl/general/zcl_onoff.c \
             zigbee/zcl/ota_upgrading/zcl_ota.c)
@@ -274,6 +276,13 @@ jobs:
             -o build/host-tests/test_glsd301p_stack_nv
           cc $strict $inc src/glsd301p_startup.c tests/test_glsd301p_startup.c \
             -o build/host-tests/test_glsd301p_startup
+          # shellcheck disable=SC2086
+          cc $strict $inc src/glsd301p_timebase.c src/glsd301p_link_manager.c \
+            src/glsd301p_link_diagnostics.c tests/test_glsd301p_link_manager.c \
+            -o build/host-tests/test_glsd301p_link_manager
+          # shellcheck disable=SC2086
+          cc $strict $inc src/glsd301p_reporting.c tests/test_glsd301p_reporting.c \
+            -o build/host-tests/test_glsd301p_reporting
       - name: Install 32-bit toolchain for pool-exact harnesses
         shell: bash
         run: |
@@ -296,6 +305,15 @@ jobs:
           set -euo pipefail
           python3 tools/test_glsd301p_startup_nv.py --sdk-root telink-sdk/tl_zigbee_sdk --out build/startup-nv | tee build/startup-nv-result.log
           grep -q '^SDK_NV_ISOLATION=PASS' build/startup-nv-result.log
+      - name: Exercise reporting-table restore (P8 patched; pristine overflow repro)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/test_glsd301p_report_restore.py \
+            --sdk-root telink-sdk/tl_zigbee_sdk \
+            --pristine-nv build/orig-sdk/zigbee/zcl/zcl_nv.c \
+            --out build/report-restore | tee build/report-restore.log
+          grep -q '^REPORT_RESTORE=PASS' build/report-restore.log
       - name: Build M4 dispatch harness (real patched SDK ZCL + ASan/UBSan)
         shell: bash
         run: |
@@ -359,7 +377,7 @@ jobs:
             src/glsd301p_power_stage_policy.c src/glsd301p_output_guard.c \
             src/glsd301p_push_input.c src/glsd301p_pb4_compat.c src/glsd301p_runtime_core.c \
             src/glsd301p_uart_transport.c src/glsd301p_timebase.c src/glsd301p_uart_service.c \
-            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c tests/host/hw_stub.c \
+            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c src/glsd301p_link_manager.c tests/host/hw_stub.c \
             tests/host/alloc_observe.c \
             tests/test_glsd301p_zcl_dispatch.c -o build/host-tests/test_glsd301p_zcl_dispatch
       - name: R25/R26 mutant controls (ephemeral copies, expect kill)
@@ -421,7 +439,7 @@ jobs:
             src/glsd301p_power_stage_policy.c src/glsd301p_output_guard.c \
             src/glsd301p_push_input.c src/glsd301p_pb4_compat.c src/glsd301p_runtime_core.c \
             src/glsd301p_uart_transport.c src/glsd301p_timebase.c src/glsd301p_uart_service.c \
-            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c tests/host/hw_stub.c \
+            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c src/glsd301p_link_manager.c tests/host/hw_stub.c \
             tests/host/alloc_observe.c \
             tests/test_glsd301p_zcl_dispatch.c -o "$mut/dispatch_narrow"
           if "$mut/dispatch_narrow" r26_boundary >"$mut/narrow.log" 2>&1; then
@@ -474,7 +492,7 @@ jobs:
             src/glsd301p_power_stage_policy.c src/glsd301p_output_guard.c \
             src/glsd301p_push_input.c src/glsd301p_pb4_compat.c src/glsd301p_runtime_core.c \
             src/glsd301p_uart_transport.c src/glsd301p_timebase.c src/glsd301p_uart_service.c \
-            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c tests/host/hw_stub.c \
+            src/glsd301p_control.c src/glsd301p_identify.c src/glsd301p_zcl_commands.c src/glsd301p_link_manager.c tests/host/hw_stub.c \
             tests/host/alloc_observe.c \
             tests/test_glsd301p_zcl_dispatch.c -o "$mut/dispatch_packed"
           if "$mut/dispatch_packed" r26_boundary >"$mut/packed.log" 2>&1; then
@@ -594,11 +612,14 @@ jobs:
           build/host-tests/test_glsd301p_health
           build/host-tests/test_glsd301p_stack_nv
           build/host-tests/test_glsd301p_startup
+          build/host-tests/test_glsd301p_link_manager
+          build/host-tests/test_glsd301p_reporting
       - name: Run health decoder fixtures
         shell: bash
         run: |
           set -euo pipefail
           python3 tools/tests/test_glsd301p_health_decode.py -v
+          python3 tools/tests/test_glsd301p_link_decode.py -v
           python3 tools/tests/test_glsd301p_bench.py -v
       - name: Adversarially verify End Device architecture firewall
         shell: bash
