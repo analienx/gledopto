@@ -97,6 +97,84 @@ def ed009_rollback_request(image: bytes, url: str, candidate_file_version: int) 
     }
 
 
+def _bound_candidate(candidate: Path, sidecar_path: Path) -> tuple[bytes, dict, str, str, int]:
+    """Candidate bytes bound to their quarantine sidecar; version from the OTA header."""
+    data = candidate.read_bytes()
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    digest256 = hashlib.sha256(data).hexdigest()
+    digest512 = hashlib.sha512(data).hexdigest()
+    if sidecar.get("targetIeee") != TARGET_IEEE:
+        raise ReleasePlanError("candidate sidecar is not locked to the production IEEE")
+    if sidecar.get("bytes") != len(data):
+        raise ReleasePlanError("candidate byte count differs from quarantine sidecar")
+    if sidecar.get("sha256") != digest256 or sidecar.get("sha512") != digest512:
+        raise ReleasePlanError("candidate bytes do not match quarantine hashes")
+    if sidecar.get("authorizationGranted") is not False:
+        raise ReleasePlanError("candidate sidecar authorization must be literal false")
+    try:
+        header_version = validate_ota(data)["fileVersion"]
+    except EndDeviceOtaError as exc:
+        raise ReleasePlanError(f"candidate is not a valid End Device OTA: {exc}") from exc
+    if sidecar.get("fileVersion") != header_version:
+        raise ReleasePlanError("sidecar fileVersion does not match the candidate OTA header")
+    return data, sidecar, digest256, digest512, header_version
+
+
+def build_ed009_upgrade_plan(
+    candidate: Path,
+    sidecar_path: Path,
+    url: str,
+    rollback_image: Path,
+    rollback_url: str,
+) -> dict:
+    """Inert plan for the custom-to-custom ED-009 -> candidate upgrade.
+
+    The stock-to-custom preflight does not model this step; its recovery is
+    the pinned ED-009 rollback (a /downgrade that needs a reachable device),
+    so the rollback is mandatory here.
+    """
+    if not _valid_url(url) or urlparse(url).path.lower().endswith(".json"):
+        raise ReleasePlanError("candidate URL must be an explicit http(s) image URL, not an index")
+    if rollback_url == url:
+        raise ReleasePlanError("rollback URL must differ from the candidate URL")
+    data, sidecar, digest256, digest512, header_version = _bound_candidate(candidate, sidecar_path)
+    if not ED009_FILE_VERSION < header_version:
+        raise ReleasePlanError("candidate must be newer than the installed ED-009")
+    rollback = ed009_rollback_request(rollback_image.read_bytes(), rollback_url, header_version)
+    return {
+        "schema": 1,
+        "planType": "GLSD301P_ED009_UPGRADE_REVIEW",
+        "targetIeee": TARGET_IEEE,
+        "usesGlobalOverrideIndex": False,
+        "installedFileVersion": ED009_FILE_VERSION,
+        "candidateUrl": url,
+        "candidate": {
+            "file": candidate.name,
+            "bytes": len(data),
+            "sha256": digest256,
+            "sha512": digest512,
+            "sourceHead": sidecar.get("sourceHead"),
+            "fileVersion": header_version,
+        },
+        "plannedUpdateRequest": {
+            "topic": UPDATE_TOPIC,
+            "payload": {"id": TARGET_IEEE, "url": url},
+            "expectedServedSha512": digest512,
+            "z2mVerifiesImageHash": False,
+        },
+        "plannedRollbackRequest": rollback,
+        "authorizationGranted": False,
+        "AUTHORIZATION_GRANTED": False,
+        "executionPermitted": False,
+        "humanAuthorizationRequiredAfterPlan": True,
+        "stopBoundary": (
+            "This plan is inert. A separate explicit human authorization is required immediately "
+            "before any live per-device OTA request; the device must answer as ED-009 "
+            "(0x7F0A0001) when it is sent. A candidate that does not boot cannot be rolled back over the air."
+        ),
+    }
+
+
 def build_plan(
     candidate: Path,
     sidecar_path: Path,
@@ -121,37 +199,18 @@ def build_plan(
             raise ReleasePlanError(
                 f"{name} URL ends in .json; Zigbee2MQTT would read it as an OTA index, not the image"
             )
-    data = candidate.read_bytes()
-    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    # The version ordering the /downgrade recovery relies on comes from the
+    # candidate bytes themselves, not from an unbound JSON field.
+    data, sidecar, digest256, digest512, header_version = _bound_candidate(candidate, sidecar_path)
     preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
-    digest256 = hashlib.sha256(data).hexdigest()
-    digest512 = hashlib.sha512(data).hexdigest()
-    if sidecar.get("targetIeee") != TARGET_IEEE:
-        raise ReleasePlanError("candidate sidecar is not locked to the production IEEE")
-    if sidecar.get("bytes") != len(data):
-        raise ReleasePlanError("candidate byte count differs from quarantine sidecar")
-    if sidecar.get("sha256") != digest256 or sidecar.get("sha512") != digest512:
-        raise ReleasePlanError("candidate bytes do not match quarantine hashes")
-    if sidecar.get("authorizationGranted") is not False:
-        raise ReleasePlanError("candidate sidecar authorization must be literal false")
     if preflight.get("targetIeee") != TARGET_IEEE:
         raise ReleasePlanError("preflight target IEEE mismatch")
     if preflight.get("AUTHORIZATION_GRANTED") is not False:
         raise ReleasePlanError("preflight authorization must be literal false")
     if preflight.get("candidate", {}).get("sha256") != digest256:
         raise ReleasePlanError("preflight is not bound to these candidate bytes")
-    # The version ordering the /downgrade recovery relies on must come from
-    # the candidate bytes themselves, not from an unbound JSON field.
-    try:
-        header_version = validate_ota(data)["fileVersion"]
-    except EndDeviceOtaError as exc:
-        raise ReleasePlanError(f"candidate is not a valid End Device OTA: {exc}") from exc
-    for name, declared in (
-        ("sidecar", sidecar.get("fileVersion")),
-        ("preflight", preflight.get("candidate", {}).get("fileVersion")),
-    ):
-        if declared != header_version:
-            raise ReleasePlanError(f"{name} fileVersion does not match the candidate OTA header")
+    if preflight.get("candidate", {}).get("fileVersion") != header_version:
+        raise ReleasePlanError("preflight fileVersion does not match the candidate OTA header")
 
     recovery_planned = recovery_url is not None
     vendor = (
@@ -246,7 +305,11 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("candidate", type=Path)
     p.add_argument("sidecar", type=Path)
-    p.add_argument("preflight", type=Path)
+    p.add_argument("preflight", type=Path, nargs="?",
+                   help="stock-to-custom preflight; omit with --upgrade-from-ed009")
+    p.add_argument("--upgrade-from-ed009", action="store_true",
+                   help="plan the custom-to-custom ED-009 upgrade (no stock preflight; "
+                   "--rollback-image/--rollback-url required)")
     p.add_argument("--url", required=True)
     p.add_argument(
         "--recovery-url",
@@ -257,9 +320,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rollback-url", help="explicit http(s) URL serving --rollback-image")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args(argv)
+    if a.upgrade_from_ed009:
+        if a.preflight is not None or a.recovery_url is not None:
+            p.error("--upgrade-from-ed009 takes no stock preflight and no vendor recovery URL")
+        if a.rollback_image is None or a.rollback_url is None:
+            p.error("--upgrade-from-ed009 requires --rollback-image and --rollback-url")
+    elif a.preflight is None:
+        p.error("the preflight is required unless --upgrade-from-ed009 is given")
     try:
-        plan = build_plan(a.candidate, a.sidecar, a.preflight, a.url, a.recovery_url,
-                          a.rollback_image, a.rollback_url)
+        if a.upgrade_from_ed009:
+            plan = build_ed009_upgrade_plan(a.candidate, a.sidecar, a.url,
+                                            a.rollback_image, a.rollback_url)
+        else:
+            plan = build_plan(a.candidate, a.sidecar, a.preflight, a.url, a.recovery_url,
+                              a.rollback_image, a.rollback_url)
     except ReleasePlanError as exc:
         p.error(str(exc))
     a.out.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
