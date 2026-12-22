@@ -2176,20 +2176,22 @@ static void test_r9_repeated_minimum_with_onoff_stays_off(void)
     assert_frames_off_range(base, host_uart_accepted_count());
 }
 
-static void test_r9_equal_level_with_onoff_preserves_output(void)
+static void test_r9_equal_level_with_onoff_lights_from_off(void)
 {
     const u8 to_mid[] = {0x40u, 0x00u, 0x00u};
     uint32_t base;
 
-    /* Equal target from OFF must not invent an increase. */
+    /* "Turn on at the stored brightness" from OFF lights (ED-011). */
     r9_setup_off_at_mid();
     base = host_uart_accepted_count();
     assert(dispatch_level(ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, to_mid,
                           (u16)sizeof(to_mid)) == ZCL_STA_SUCCESS);
+    assert(g_onoff == 1u);
     pump_ms(10u);
-    assert(!g_runtime.logical_output_enabled);
+    assert(g_runtime.logical_output_enabled);
     assert(g_level.current_level == 0x40u);
-    assert_frames_off_range(base, host_uart_accepted_count());
+    assert(host_uart_accepted_count() == base + 1u);
+    assert_frame_level_at(base, 0x40u);
 
     /* Equal target from ON preserves ON (PASS-NOW control). */
     r9_setup_off_at_mid();
@@ -2240,21 +2242,49 @@ static void test_r9_zero_step_with_onoff_no_energize(void)
     assert(g_level.current_level == 0x40u);
 }
 
-static void test_r9_downward_from_off_stays_off(void)
+static void test_r9_lower_target_from_off_lights(void)
 {
     const u8 down[] = {0x10u, 0x14u, 0x00u};
+    const u8 now[] = {0x20u, 0x00u, 0x00u};
+    uint8_t f[6];
     uint32_t base;
+    uint32_t i;
 
-    /* 2 s descent; early ticks hold the quantized sample (no-change). */
+    /* 2 s fade: lit at admission, rising from minimum. The stored 0x40
+     * must never flash on the way to the lower target (ED-011). */
     r9_setup_off_at_mid();
+    base = host_uart_accepted_count();
     assert(dispatch_level(ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, down,
                           (u16)sizeof(down)) == ZCL_STA_SUCCESS);
-    base = host_uart_accepted_count();
+    assert(g_onoff == 1u);
     pump_ms(2500u);
     assert(g_level.mode == GLSD301P_LEVEL_IDLE);
     assert(g_level.current_level == 0x10u);
-    assert(!g_runtime.logical_output_enabled);
+    assert(g_runtime.logical_output_enabled);
     assert(host_uart_accepted_count() > base);
+    for (i = base; i < host_uart_accepted_count(); i++) {
+        assert(host_uart_accepted_frame(i, f));
+        assert(f[3] >= DISPATCH_MIN_LEVEL && f[3] <= 0x10u);
+    }
+
+    /* Immediate form: one frame, straight to the target. */
+    r9_setup_off_at_mid();
+    base = host_uart_accepted_count();
+    assert(dispatch_level(ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, now,
+                          (u16)sizeof(now)) == ZCL_STA_SUCCESS);
+    pump_ms(10u);
+    assert(g_runtime.logical_output_enabled);
+    assert(host_uart_accepted_count() == base + 1u);
+    assert_frame_level_at(base, 0x20u);
+
+    /* The plain command never changes OnOff. */
+    r9_setup_off_at_mid();
+    base = host_uart_accepted_count();
+    assert(dispatch_level(ZCL_CMD_LEVEL_MOVE_TO_LEVEL, now,
+                          (u16)sizeof(now)) == ZCL_STA_SUCCESS);
+    pump_ms(10u);
+    assert(!g_runtime.logical_output_enabled);
+    assert(g_level.current_level == 0x20u);
     assert_frames_off_range(base, host_uart_accepted_count());
 }
 
@@ -2305,26 +2335,23 @@ static void test_r9_replacement_and_fault(void)
 {
     const u8 down_far[] = {0x30u, 0x14u, 0x00u};
     const u8 down_near[] = {0x10u, 0x14u, 0x00u};
-    uint32_t base;
 
-    /* A retargeted downward-from-OFF leg stays OFF throughout. */
+    /* A lower target from OFF, retargeted mid-fade, stays lit. */
     r9_setup_off_at_mid();
     assert(dispatch_level(ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, down_far,
                           (u16)sizeof(down_far)) == ZCL_STA_SUCCESS);
     pump_ms(500u);
-    base = host_uart_accepted_count();
     assert(dispatch_level(ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, down_near,
                           (u16)sizeof(down_near)) == ZCL_STA_SUCCESS);
     pump_ms(2500u);
     assert(g_level.mode == GLSD301P_LEVEL_IDLE);
     assert(g_level.current_level == 0x10u);
-    assert(!g_runtime.logical_output_enabled);
-    assert_frames_off_range(base, host_uart_accepted_count());
+    assert(g_runtime.logical_output_enabled);
 
     /* Fault during the leg cancels and holds OFF (PASS-NOW control). */
     r9_setup_off_at_mid();
-    assert(dispatch_level(ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, down_near,
-                          (u16)sizeof(down_near)) == ZCL_STA_SUCCESS);
+    assert(dispatch_level(ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, down_far,
+                          (u16)sizeof(down_far)) == ZCL_STA_SUCCESS);
     pump_ms(200u);
     host_uart_set_busy(true);
     pump_ms(40u);
@@ -4694,9 +4721,9 @@ typedef struct r9_r16_case {
 
 static const r9_r16_case_t r9_r16_matrix[] = {
     {"r9_repeat_min", test_r9_repeated_minimum_with_onoff_stays_off},
-    {"r9_equal", test_r9_equal_level_with_onoff_preserves_output},
+    {"r9_equal", test_r9_equal_level_with_onoff_lights_from_off},
     {"r9_zero_step", test_r9_zero_step_with_onoff_no_energize},
-    {"r9_down_off", test_r9_downward_from_off_stays_off},
+    {"r9_lower_lit", test_r9_lower_target_from_off_lights},
     {"r9_up_onset", test_r9_upward_onset_applies_on},
     {"r9_replace_fault", test_r9_replacement_and_fault},
     {"r9_move_down", test_r9_move_down_from_off_stays_off},

@@ -351,6 +351,11 @@ WithOnOff from OFF — the defect itself).
 Validation: 7 R9 matrix cases green @ 5937ddf (boundary
 37221176908); AP suites green.
 
+Superseded in part by ED-011 (2026-12-22): Move to Level With On/Off from OFF
+to a target above minimum now lights, also when that target is equal to or
+below the stored level (`glsd301p_control_level_wake`). The original defect
+stays fixed: repeating the minimum command never re-energizes.
+
 ## R10 — Groups accepts malformed Add, rejects valid Add If Identifying (P2, CONFIRMED)
 
 Source: `tools/apply_glsd301p_sdk_patches.py:294,335,372` (P4) and

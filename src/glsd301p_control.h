@@ -218,6 +218,14 @@ void glsd301p_control_level_cancel(glsd301p_control_ctx_t *ctx);
  */
 void glsd301p_control_level_freeze(glsd301p_control_ctx_t *ctx);
 
+/*
+ * Call before Move to Level With On/Off. Zigbee2MQTT sends only that command
+ * for "turn on at brightness X", so an OFF lamp must light for any target
+ * above minimum. Its stored level is not visible: when the target is at or
+ * below it, restart from minimum so the command is an ordinary increase.
+ */
+void glsd301p_control_level_wake(glsd301p_control_ctx_t *ctx, uint8_t target);
+
 /* Owned static Level event callback (GLSD301P_TIMER_LEVEL_MS). */
 int glsd301p_control_level_cb(void *data);
 

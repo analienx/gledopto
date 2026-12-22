@@ -86,7 +86,7 @@ function zclString(source, name) {
         fail("ED-008 must not expose unsupported startup control");
     const foundExposes = typeof found.exposes === "function" ? found.exposes({softwareBuildID:build}, {}) : found.exposes;
     if (!foundExposes.some(e => e.name === "power_on_behavior")) fail(build + " fingerprint did not win");
-    for (const [buildID,expected] of [["GLSD-ED-009",true],["GLSD-ED-010",true],["GLSD-ED-099",true],
+    for (const [buildID,expected] of [["GLSD-ED-009",true],["GLSD-ED-010",true],["GLSD-ED-011",true],["GLSD-ED-099",true],
         ["GLSD-ED-100",true],["GLSD-ED-999",true],["GLSD-ED-007",false],
         ["GLSD-ED-008",false],["GLSD-ED-009-extra",false],["garbage",false]]) {
         const resolved=await zhc.findByDevice({modelID:model,manufacturerName:vendor,

@@ -545,6 +545,22 @@ void glsd301p_control_level_freeze(glsd301p_control_ctx_t *ctx)
     glsd301p_control_level_cancel(ctx);
 }
 
+void glsd301p_control_level_wake(glsd301p_control_ctx_t *ctx, uint8_t target)
+{
+    if (ctx == NULL || ctx->level == NULL || !glsd301p_control_ready(ctx)) {
+        return;
+    }
+    glsd301p_control_level_freeze(ctx);
+    if (!glsd301p_control_ready(ctx) || ctx->runtime->logical_output_enabled) {
+        return;
+    }
+    target = glsd301p_control_clamp_level(ctx, target);
+    if (target > ctx->min_level && target <= ctx->runtime->current_level) {
+        ctx->runtime->current_level = ctx->min_level;
+        glsd301p_control_sync_from_runtime(ctx);
+    }
+}
+
 int glsd301p_control_level_cb(void *data)
 {
     glsd301p_control_ctx_t *ctx = (glsd301p_control_ctx_t *)data;
