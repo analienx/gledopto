@@ -24,7 +24,7 @@ APP_SLOT_SIZE=0x34000
 BANK_B_BASE=0x40000
 BANK_B_SLOT_END=0x74000
 MAC_REGION_START=0x76000
-FILE_VERSION=0x7F0B0001
+FILE_VERSION=0x7F0C0001
 # Basic dateCode = UTC date of the exact commit built (deterministic per SHA).
 DATE_CODE="$(TZ=UTC0 git -C "$ROOT" show -s --format=%cd --date=format-local:%Y%m%d HEAD)"
 [[ "$DATE_CODE" =~ ^20[0-9]{6}$ ]] || { echo 'ERROR: cannot derive dateCode from the commit date' >&2; exit 2; }
@@ -324,23 +324,23 @@ grep -q 'glsd301p_health_note_bdb_status' "$TARGET/glsd301p_telink_target.c" || 
 if grep -q 'nv_\|zcl_nv\|reportAttr\|zcl_report' "$CORE/glsd301p_health.c"; then
   echo 'ERROR: health snapshot must not touch NVM or reporting' >&2; exit 1;
 fi
-grep -q '#define FILE_VERSION[[:space:]]*0x7F0B0001' "$TARGET/version_cfg.h" || {
-  echo 'ERROR: FILE_VERSION must be the allocated 0x7F0B0001' >&2; exit 1;
+grep -q '#define FILE_VERSION[[:space:]]*0x7F0C0001' "$TARGET/version_cfg.h" || {
+  echo 'ERROR: FILE_VERSION must be the allocated 0x7F0C0001' >&2; exit 1;
 }
-grep -q '#define APP_BUILD[[:space:]]*0x0B' "$TARGET/version_cfg.h" || {
-  echo 'ERROR: APP_BUILD must be the allocated 0B' >&2; exit 1;
+grep -q '#define APP_BUILD[[:space:]]*0x0C' "$TARGET/version_cfg.h" || {
+  echo 'ERROR: APP_BUILD must be the allocated 0C' >&2; exit 1;
 }
 # The over-the-air Basic identity must match the declared DEV_IDENTITY.
-grep -Fq "g_basic_sw_build_id[] = {11,'G','L','S','D','-','E','D','-','0','1','0'};"   "$TARGET/glsd301p_telink_target.c" || {
-  echo 'ERROR: Basic swBuildId must report GLSD-ED-010' >&2; exit 1;
+grep -Fq "g_basic_sw_build_id[] = {11,'G','L','S','D','-','E','D','-','0','1','1'};"   "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: Basic swBuildId must report GLSD-ED-011' >&2; exit 1;
 }
 grep -Fq "g_basic_date_code[] = {8,GLSD301P_DATE_CODE_CHARS};"   "$TARGET/glsd301p_telink_target.c" || {
   echo 'ERROR: Basic dateCode must come from the build commit date' >&2; exit 1;
 }
-grep -Fq "g_basic_app_version = 0x0Bu;" "$TARGET/glsd301p_telink_target.c" || {
-  echo 'ERROR: Basic appVersion must report APP_BUILD 0x0B' >&2; exit 1;
+grep -Fq "g_basic_app_version = 0x0Cu;" "$TARGET/glsd301p_telink_target.c" || {
+  echo 'ERROR: Basic appVersion must report APP_BUILD 0x0C' >&2; exit 1;
 }
-[[ "$FILE_VERSION" == '0x7F0B0001' ]] || {
+[[ "$FILE_VERSION" == '0x7F0C0001' ]] || {
   echo 'ERROR: build FILE_VERSION drifted from allocated identity' >&2; exit 1;
 }
 
@@ -770,7 +770,7 @@ PY
   echo "ADAPTIVE_PARENT=$adaptive_parent"
   echo REPORTING=SDK_TABLE_8_P8_VALIDATED_RESTORE_DEFAULTS_MISSING_ONLY_ONOFF_0_600_LEVEL_1_600_1_SERVICE_1S
   echo LEVEL_TICK=40MS_ADVANCE_TO_NOW_DEDUP_8_350MS
-  echo "DEV_IDENTITY=GLSD-ED-010_APP_BUILD_0B_FILE_VERSION_0x7F0B0001_DATE_$DATE_CODE"
+  echo "DEV_IDENTITY=GLSD-ED-011_APP_BUILD_0C_FILE_VERSION_0x7F0C0001_DATE_$DATE_CODE"
   python3 - "$DIR/sdk-patches.json" <<'PY'
 import json, sys
 report = json.load(open(sys.argv[1]))

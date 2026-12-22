@@ -1,5 +1,19 @@
 # STATUS — GL-SD-301P
 
+## 2026-12-22: ED-011 candidate in review (not installed)
+
+`GLSD-ED-011` (`0x7F0C0001`) fixes two faults of ED-010, the build now on the
+reference lamp:
+
+- Move to Level With On/Off from OFF lights for every target above minimum.
+  Before, a target at or below the stored level left the lamp OFF, and that is
+  the only command Zigbee2MQTT sends for "turn on at brightness X". This
+  replaces the R9 choice for equal and lower targets; a target of minimum, and
+  Step and Move, behave as before. A fade rises from minimum, so the old level
+  never flashes.
+- Holding the push button stops at minimum. The stock step could land on 1,
+  which the startup record never saves.
+
 ## 2026-12-15: ED-010 review fixes, needs a fresh review (not installed)
 
 An independent review found by disassembly that the pinned `libzb_ed.a`

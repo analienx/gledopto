@@ -21,8 +21,8 @@ from glsd301p_health_decode import decode_health_snapshot
 from glsd301p_link_decode import decode_link_snapshot
 
 TARGET = "0xa4c13850cfcdb3a4"
-BUILD = "GLSD-ED-010"
-VERSION = 0x7F0B0001
+BUILD = "GLSD-ED-011"
+VERSION = 0x7F0C0001
 ROOT = Path(__file__).resolve().parents[1]
 OTA_NAMES = {0: "upgradeServerId", 2: "currentFileVersion", 6: "imageUpgradeStatus"}
 STARTUP_CASES={'on':(1,False),'off':(0,True),'toggle':(2,True),
@@ -61,7 +61,7 @@ def validate_profile(p: dict) -> None:
     if p.get("endpoint") != 11 or p.get("role") != "EndDevice":
         raise ValueError("profile must specify endpoint 11 and EndDevice")
     version=p.get('file_version')
-    known={'GLSD-ED-008':0x7F090001,'GLSD-ED-009':0x7F0A0001,'GLSD-ED-010':0x7F0B0001}
+    known={'GLSD-ED-008':0x7F090001,'GLSD-ED-009':0x7F0A0001,'GLSD-ED-010':0x7F0B0001,'GLSD-ED-011':0x7F0C0001}
     if type(version) is not int or not 0<version<=0xffffffff or (build in known and version!=known[build]):
         raise ValueError("profile must pin the matching file_version")
     if not isinstance(p.get("mqtt_config"), str):

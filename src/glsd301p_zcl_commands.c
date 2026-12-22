@@ -240,6 +240,9 @@ uint8_t glsd301p_zcl_level_command_from(glsd301p_zcl_ctx_t *ctx,
     case ZCL_CMD_LEVEL_MOVE_TO_LEVEL:
     case ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF: {
         moveToLvl_t *cmd = (moveToLvl_t *)payload;
+        if (cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF) {
+            glsd301p_control_level_wake(ctx->control, cmd->level);
+        }
         started = glsd301p_control_level_start_target(
             ctx->control, cmd->level, cmd->transitionTime,
             (uint8_t)(cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF ? 1u : 0u));

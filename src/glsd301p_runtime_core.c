@@ -212,6 +212,11 @@ glsd301p_runtime_result_t glsd301p_runtime_core_poll_push_ex(
         requested_level = glsd301p_push_level_step(
             core->current_level,
             glsd301p_push_decoder_direction(&core->push_decoder));
+        /* The stock step can land on 1 (11 - 10), below minimum. Startup
+         * state never saves such a level. */
+        if (!core->allow_below_min && requested_level < core->minimum_output) {
+            requested_level = core->minimum_output;
+        }
 
         result = glsd301p_output_guard_encode_normal(&core->output_guard,
                                                       true,

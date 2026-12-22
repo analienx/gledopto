@@ -54,7 +54,14 @@ conversion by OTA (this unit was first converted by SWire) and vendor
 recovery by OTA. The repository README explains how to reuse it on another
 GL-SD-301P.
 
-## ED-010 candidate (in review, not installed)
+## ED-011 candidate (in review, not installed)
+
+`GLSD-ED-011`, file version `0x7F0C0001` (APP_BUILD `0x0C`). Same attributes
+and reporting as ED-010; see `STATUS.md` for its two fixes. The release planner
+still models only the upgrade from ED-009. Installing over ED-010 needs that
+mode extended first, with a pinned ED-010 rollback image.
+
+## ED-010 (installed on the reference lamp)
 
 ```text
 softwareBuildID    GLSD-ED-010

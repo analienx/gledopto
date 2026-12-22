@@ -163,6 +163,18 @@ static void test_push_updates_guarded_logical_state(void)
         expect_frame(out, expected_step);
     }
     assert(core.current_level == 90u);
+
+    /* 11 - 10 would leave the lamp at 1, below minimum: hold minimum. */
+    glsd301p_runtime_core_init(&core);
+    assert(glsd301p_runtime_core_restore_state(&core, true, 11u, 2u, false, out) ==
+           GLSD301P_RUNTIME_FRAME_READY);
+    qualify_push(&core, out);
+    result = GLSD301P_RUNTIME_NO_FRAME;
+    while (result == GLSD301P_RUNTIME_NO_FRAME) {
+        result = glsd301p_runtime_core_poll_push(&core, false, out);
+    }
+    assert(result == GLSD301P_RUNTIME_FRAME_READY);
+    assert(core.current_level == 2u);
 }
 
 

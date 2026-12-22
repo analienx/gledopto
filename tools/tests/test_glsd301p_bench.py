@@ -125,7 +125,7 @@ class BenchTests(unittest.TestCase):
 
     def test_profiles_accept_installed_and_candidate_and_pin_versions(self):
         base={'ieee':bench.TARGET,'endpoint':11,'role':'EndDevice','mqtt_config':str(Path(tempfile.gettempdir())/'private-mqtt.yaml')}
-        for build,version in [('GLSD-ED-008',0x7f090001),('GLSD-ED-009',0x7f0a0001),('GLSD-ED-010',0x7f0b0001)]:
+        for build,version in [('GLSD-ED-008',0x7f090001),('GLSD-ED-009',0x7f0a0001),('GLSD-ED-010',0x7f0b0001),('GLSD-ED-011',0x7f0c0001)]:
             bench.validate_profile({**base,'build':build,'file_version':version})
         with self.assertRaises(ValueError):bench.validate_profile({**base,'build':'GLSD-ED-009','file_version':0x7f090001})
         with self.assertRaises(ValueError):bench.validate_profile({**base,'build':'GLSD-ED-010','file_version':0x7f0a0001})

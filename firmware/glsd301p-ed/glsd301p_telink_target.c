@@ -91,7 +91,7 @@ static u8 g_zcl_online;
 
 /* Independent implementation identity; hardware/stack lineage remains explicit. */
 static u8 g_basic_zcl_version = 0x03u;
-static u8 g_basic_app_version = 0x0Bu;
+static u8 g_basic_app_version = 0x0Cu;
 static u8 g_basic_stack_version = 0x02u;
 static u8 g_basic_hw_version = 0x02u;
 static u8 g_basic_power_source = POWER_SOURCE_MAINS_1_PHASE;
@@ -103,7 +103,7 @@ static u8 g_basic_model_id[] = {13,'G','L','-','S','D','-','3','0','1','P','-','
 #error GLSD301P_DATE_CODE_CHARS must come from the build
 #endif
 static u8 g_basic_date_code[] = {8,GLSD301P_DATE_CODE_CHARS};
-static u8 g_basic_sw_build_id[] = {11,'G','L','S','D','-','E','D','-','0','1','0'};
+static u8 g_basic_sw_build_id[] = {11,'G','L','S','D','-','E','D','-','0','1','1'};
 
 /*
  * RAM-only v2 health snapshot body for Basic:0xFF10. The length prefix is
