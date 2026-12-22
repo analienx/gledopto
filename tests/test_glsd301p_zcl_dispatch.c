@@ -2277,14 +2277,14 @@ static void test_r9_lower_target_from_off_lights(void)
     assert(host_uart_accepted_count() == base + 1u);
     assert_frame_level_at(base, 0x20u);
 
-    /* The plain command never changes OnOff. */
+    /* While off, the SDK gate drops the plain command altogether. */
     r9_setup_off_at_mid();
     base = host_uart_accepted_count();
     assert(dispatch_level(ZCL_CMD_LEVEL_MOVE_TO_LEVEL, now,
                           (u16)sizeof(now)) == ZCL_STA_SUCCESS);
     pump_ms(10u);
     assert(!g_runtime.logical_output_enabled);
-    assert(g_level.current_level == 0x20u);
+    assert(g_level.current_level == 0x40u);
     assert_frames_off_range(base, host_uart_accepted_count());
 }
 
