@@ -56,10 +56,17 @@ GL-SD-301P.
 
 ## ED-011 candidate (in review, not installed)
 
-`GLSD-ED-011`, file version `0x7F0C0001` (APP_BUILD `0x0C`). Same attributes
-and reporting as ED-010; see `STATUS.md` for its two fixes. The release planner
-still models only the upgrade from ED-009. Installing over ED-010 needs that
-mode extended first, with a pinned ED-010 rollback image.
+`GLSD-ED-011`, file version `0x7F0C0001` (APP_BUILD `0x0C`), uses the same
+attributes and reporting as ED-010. See `STATUS.md` for its two fixes.
+
+Use `tools/glsd301p_release_plan.py --upgrade-from-ed010` with the reviewed
+ED-011 OTA and quarantine sidecar from [run 52080709072](https://github.com/analienx/gledopto/actions/runs/52080709072).
+Supply the installed ED-010 OTA from [run 49498142915](https://github.com/analienx/gledopto/actions/runs/49498142915)
+with `--rollback-image`, plus distinct direct OTA URLs via `--url` and
+`--rollback-url`. The planner checks both images against their pinned hashes
+and writes an inert plan to `--out`. Before a live update, confirm the
+running ED-010 build and file version and verify both served images by SHA-512.
+Rollback over Zigbee requires a reachable device.
 
 ## ED-010 (installed on the reference lamp)
 
