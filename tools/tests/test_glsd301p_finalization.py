@@ -552,6 +552,67 @@ class FinalizationTests(unittest.TestCase):
                                    "--upgrade-from-ed009", "--out", str(out)])
             self.assertFalse(out.exists())
 
+    def test_ed010_upgrade_cli_pins_candidate_and_rollback(self) -> None:
+        ed010 = release_plan.ED010_FILE_VERSION
+        with mock.patch.object(wrapper, "DEFAULT_FILE_VERSION", ed010):
+            image = wrapper.build_ota(finalized_inner(ed010))
+        url, back = "https://example.invalid/ed011.ota", "https://example.invalid/ed010.ota"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            candidate, sidecar = self._candidate(root)
+            meta = json.loads(sidecar.read_text())
+            rollback = root / "ed010.ota"
+            rollback.write_bytes(image)
+            out = root / "plan.json"
+            args = [str(candidate), str(sidecar), "--upgrade-from-ed010", "--url", url,
+                    "--rollback-image", str(rollback), "--rollback-url", back, "--out", str(out)]
+            pins = {
+                "ED011_SOURCE_HEAD": meta["sourceHead"], "ED011_SHA256": meta["sha256"],
+                "ED011_SHA512": meta["sha512"], "ED010_SHA256": hashlib.sha256(image).hexdigest(),
+                "ED010_SHA512": hashlib.sha512(image).hexdigest(),
+            }
+            with self.assertRaisesRegex(release_plan.ReleasePlanError, "reviewed ED-011"):
+                release_plan.build_ed010_upgrade_plan(candidate, sidecar, url, rollback, back)
+            with mock.patch.multiple(release_plan, **pins):
+                self.assertEqual(release_plan.main(args), 0)
+                plan = json.loads(out.read_text())
+                self.assertEqual(plan["planType"], "GLSD301P_ED010_UPGRADE_REVIEW")
+                self.assertEqual(plan["installedFileVersion"], ed010)
+                self.assertEqual(plan["candidate"]["fileVersion"], 0x7F0C0001)
+                self.assertEqual(plan["plannedUpdateRequest"]["payload"],
+                                 {"id": wrapper.TARGET_IEEE, "url": url})
+                self.assertEqual(plan["plannedUpdateRequest"]["expectedServedSha512"], meta["sha512"])
+                request = plan["plannedRollbackRequest"]
+                self.assertEqual(request["topic"], release_plan.DOWNGRADE_TOPIC)
+                self.assertEqual(request["payload"], {"id": wrapper.TARGET_IEEE, "url": back})
+                self.assertEqual(request["expectedFileVersion"], ed010)
+                self.assertEqual(request["expectedServedSha512"], pins["ED010_SHA512"])
+                self.assertTrue(request["requiresReachableDevice"])
+                self.assertFalse(plan["authorizationGranted"] or plan["executionPermitted"])
+                with self.assertRaisesRegex(release_plan.ReleasePlanError, "differ"):
+                    release_plan.build_ed010_upgrade_plan(candidate, sidecar, url, rollback, url)
+                meta["sourceHead"] = "1" * 40
+                sidecar.write_text(json.dumps(meta))
+                with self.assertRaisesRegex(release_plan.ReleasePlanError, "reviewed ED-011"):
+                    release_plan.build_ed010_upgrade_plan(candidate, sidecar, url, rollback, back)
+                meta["sourceHead"] = pins["ED011_SOURCE_HEAD"]
+                sidecar.write_text(json.dumps(meta))
+                ed009 = release_plan.ED009_FILE_VERSION
+                with mock.patch.object(wrapper, "DEFAULT_FILE_VERSION", ed009):
+                    rollback.write_bytes(wrapper.build_ota(finalized_inner(ed009)))
+                with self.assertRaisesRegex(release_plan.ReleasePlanError, "pinned ED-010"):
+                    release_plan.build_ed010_upgrade_plan(candidate, sidecar, url, rollback, back)
+
+    def test_ed010_cli_rejects_mixed_modes_and_missing_rollback(self) -> None:
+        args = ["candidate.ota", "sidecar.json", "--url", "https://example.invalid/ed011.ota",
+                "--out", "plan.json", "--upgrade-from-ed010"]
+        with self.assertRaises(SystemExit):
+            release_plan.main(args + ["--upgrade-from-ed009"])
+        with self.assertRaises(SystemExit):
+            release_plan.main(args)
+        with self.assertRaises(SystemExit):
+            release_plan.main(args + ["--recovery-url", "https://example.invalid/vendor.ota"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
